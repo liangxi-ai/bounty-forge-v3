@@ -1,0 +1,427 @@
+"""SQLite persistence and state machine for lx-bounty-loop.
+
+WAL mode, single connection per process.  Every write goes through a
+context manager so transactions are atomic.  Only public chain addresses are
+ever stored here; no secrets are read or written by this module.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+
+DEFAULT_DB = "/var/lib/lx-bounty-loop/bounty_loop.db"
+
+VALID_STATUSES = (
+    "discovered", "shortlisted", "working", "qa_passed", "submitted",
+    "won", "lost", "skipped", "expired",
+)
+OPEN_STATUSES = ("discovered", "shortlisted")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS opportunities (
+    uid TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    title TEXT,
+    sponsor TEXT,
+    url TEXT,
+    category TEXT,
+    payout_rail TEXT,
+    token TEXT,
+    reward_usd REAL,
+    deadline_ts INTEGER,
+    submissions INTEGER,
+    kyc_required INTEGER,
+    agent_access TEXT,
+    score REAL,
+    tier TEXT,
+    reasons_json TEXT,
+    warnings_json TEXT,
+    status TEXT NOT NULL DEFAULT 'discovered',
+    note TEXT,
+    workspace_dir TEXT,
+    raw_json TEXT,
+    first_seen_at INTEGER,
+    last_seen_at INTEGER,
+    notified_at INTEGER,
+    updated_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_opportunities_score ON opportunities(score DESC);
+CREATE INDEX IF NOT EXISTS idx_opportunities_status ON opportunities(status);
+CREATE INDEX IF NOT EXISTS idx_opportunities_deadline ON opportunities(deadline_ts);
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER,
+    finished_at INTEGER,
+    source_counts_json TEXT,
+    new_count INTEGER,
+    updated_count INTEGER,
+    error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS wallet_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    checked_at INTEGER,
+    chain TEXT,
+    address TEXT,
+    asset TEXT,
+    balance REAL,
+    raw_status TEXT,
+    error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_lookup
+    ON wallet_snapshots(chain, address, asset, checked_at);
+
+CREATE TABLE IF NOT EXISTS payout_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    detected_at INTEGER,
+    chain TEXT,
+    address TEXT,
+    asset TEXT,
+    prev_balance REAL,
+    new_balance REAL,
+    delta REAL,
+    notified INTEGER DEFAULT 0,
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    k TEXT PRIMARY KEY,
+    v TEXT
+);
+"""
+
+_OPPORTUNITY_COLUMNS = (
+    "uid", "source", "external_id", "title", "sponsor", "url", "category",
+    "payout_rail", "token", "reward_usd", "deadline_ts", "submissions",
+    "kyc_required", "agent_access", "score", "tier", "reasons_json",
+    "warnings_json", "status", "note", "workspace_dir", "raw_json",
+    "first_seen_at", "last_seen_at", "notified_at", "updated_at",
+)
+
+# Fields refreshed on every re-scan.  Managed fields (status/note/workspace/
+# first_seen/notified) are deliberately absent.
+_REFRESH_FIELDS = (
+    "title", "sponsor", "url", "category", "payout_rail", "token",
+    "reward_usd", "deadline_ts", "submissions", "kyc_required",
+    "agent_access", "score", "tier", "reasons_json", "warnings_json",
+    "raw_json", "last_seen_at", "updated_at",
+)
+
+
+def _json_text(value, default="[]"):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _as_int(value, default=None):
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value, default=0.0):
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class Storage:
+    """Thin, explicit data-access layer.  Callers own the lifecycle."""
+
+    def __init__(self, path=None):
+        self.path = path or os.environ.get("LX_BOUNTY_DB") or DEFAULT_DB
+        if self.path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(parent, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, timeout=15)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=15000")
+        self._conn.executescript(_SCHEMA)
+        self._conn.commit()
+
+    # -- low level -------------------------------------------------------
+    def _rows(self, sql, params=()):
+        cur = self._conn.execute(sql, params)
+        return [dict(row) for row in cur.fetchall()]
+
+    def _execute(self, sql, params=()):
+        with self._conn:
+            cur = self._conn.execute(sql, params)
+        return cur
+
+    def close(self):
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    # -- opportunities ---------------------------------------------------
+    def get_opportunity(self, uid):
+        rows = self._rows("SELECT * FROM opportunities WHERE uid = ?", (uid,))
+        return rows[0] if rows else None
+
+    def upsert_opportunity(self, item, now_ts=None):
+        """Insert a new opportunity or refresh the visible fields of one.
+
+        Returns ``"inserted"`` or ``"updated"``.  Status, note, workspace,
+        first_seen_at and notified_at are never overwritten by a re-scan.
+        """
+        now = int(now_ts if now_ts is not None else time.time())
+        uid = item["uid"]
+        existing = self.get_opportunity(uid)
+
+        if existing is None:
+            status = item.get("status") or "discovered"
+            if status not in VALID_STATUSES:
+                status = "discovered"
+            deadline = _as_int(item.get("deadline_ts"))
+            if deadline is not None and deadline <= now and status in OPEN_STATUSES:
+                status = "expired"
+            values = {
+                "uid": uid,
+                "source": item.get("source", ""),
+                "external_id": item.get("external_id", ""),
+                "title": item.get("title", ""),
+                "sponsor": item.get("sponsor", ""),
+                "url": item.get("url", ""),
+                "category": item.get("category", ""),
+                "payout_rail": item.get("payout_rail", "crypto"),
+                "token": item.get("token", ""),
+                "reward_usd": _as_float(item.get("reward_usd")),
+                "deadline_ts": deadline,
+                "submissions": _as_int(item.get("submissions"), 0),
+                "kyc_required": 1 if item.get("kyc_required") else 0,
+                "agent_access": item.get("agent_access", ""),
+                "score": _as_float(item.get("score")),
+                "tier": item.get("tier") or "C",
+                "reasons_json": _json_text(item.get("reasons_json")),
+                "warnings_json": _json_text(item.get("warnings_json")),
+                "status": status,
+                "note": item.get("note") or "",
+                "workspace_dir": item.get("workspace_dir"),
+                "raw_json": _json_text(item.get("raw_json"), "{}"),
+                "first_seen_at": now,
+                "last_seen_at": now,
+                "notified_at": _as_int(item.get("notified_at")),
+                "updated_at": now,
+            }
+            placeholders = ", ".join("?" for _ in _OPPORTUNITY_COLUMNS)
+            self._execute(
+                "INSERT INTO opportunities (%s) VALUES (%s)"
+                % (", ".join(_OPPORTUNITY_COLUMNS), placeholders),
+                tuple(values[col] for col in _OPPORTUNITY_COLUMNS),
+            )
+            return "inserted"
+
+        status = existing["status"]
+        deadline = _as_int(item.get("deadline_ts"), existing["deadline_ts"])
+        if status in OPEN_STATUSES and deadline is not None and deadline <= now:
+            status = "expired"
+
+        values = {
+            "title": item.get("title", existing["title"]),
+            "sponsor": item.get("sponsor", existing["sponsor"]),
+            "url": item.get("url", existing["url"]),
+            "category": item.get("category", existing["category"]),
+            "payout_rail": item.get("payout_rail", existing["payout_rail"]),
+            "token": item.get("token", existing["token"]),
+            "reward_usd": _as_float(item.get("reward_usd"), existing["reward_usd"] or 0.0),
+            "deadline_ts": deadline,
+            "submissions": _as_int(item.get("submissions"), existing["submissions"] or 0),
+            "kyc_required": 1 if item.get("kyc_required") else 0,
+            "agent_access": item.get("agent_access", existing["agent_access"]),
+            "score": _as_float(item.get("score"), existing["score"] or 0.0),
+            "tier": item.get("tier") or existing["tier"],
+            "reasons_json": _json_text(item.get("reasons_json"), existing["reasons_json"] or "[]"),
+            "warnings_json": _json_text(item.get("warnings_json"), existing["warnings_json"] or "[]"),
+            "raw_json": _json_text(item.get("raw_json"), existing["raw_json"] or "{}"),
+            "last_seen_at": now,
+            "updated_at": now,
+        }
+        assignments = ", ".join("%s = ?" % col for col in _REFRESH_FIELDS)
+        params = [values[col] for col in _REFRESH_FIELDS]
+        params.append(status)
+        params.append(uid)
+        self._execute(
+            "UPDATE opportunities SET %s, status = ? WHERE uid = ?" % assignments,
+            tuple(params),
+        )
+        return "updated"
+
+    def set_status(self, uid, status, note=None, now_ts=None):
+        if status not in VALID_STATUSES:
+            raise ValueError("invalid status: %s" % status)
+        now = int(now_ts if now_ts is not None else time.time())
+        if note is None:
+            cur = self._execute(
+                "UPDATE opportunities SET status = ?, updated_at = ? WHERE uid = ?",
+                (status, now, uid),
+            )
+        else:
+            cur = self._execute(
+                "UPDATE opportunities SET status = ?, note = ?, updated_at = ? WHERE uid = ?",
+                (status, note, now, uid),
+            )
+        if cur.rowcount == 0:
+            raise KeyError(uid)
+
+    def set_workspace(self, uid, workspace_dir, now_ts=None):
+        now = int(now_ts if now_ts is not None else time.time())
+        cur = self._execute(
+            "UPDATE opportunities SET workspace_dir = ?, updated_at = ? WHERE uid = ?",
+            (workspace_dir, now, uid),
+        )
+        if cur.rowcount == 0:
+            raise KeyError(uid)
+
+    def set_notified(self, uid, now_ts=None):
+        now = int(now_ts if now_ts is not None else time.time())
+        cur = self._execute(
+            "UPDATE opportunities SET notified_at = ?, updated_at = ? WHERE uid = ?",
+            (now, now, uid),
+        )
+        if cur.rowcount == 0:
+            raise KeyError(uid)
+
+    def expire_past_deadlines(self, now_ts=None):
+        now = int(now_ts if now_ts is not None else time.time())
+        cur = self._execute(
+            "UPDATE opportunities SET status = 'expired', updated_at = ? "
+            "WHERE status IN ('discovered', 'shortlisted') "
+            "AND deadline_ts IS NOT NULL AND deadline_ts <= ?",
+            (now, now),
+        )
+        return cur.rowcount
+
+    def list_opportunities(self, limit=15, status=None, rail=None, min_score=0.0, category=None):
+        clauses = ["score >= ?"]
+        params = [float(min_score)]
+        if status:
+            if status not in VALID_STATUSES:
+                raise ValueError("invalid status: %s" % status)
+            clauses.append("status = ?")
+            params.append(status)
+        if rail and rail != "all":
+            clauses.append("payout_rail = ?")
+            params.append(rail)
+        if category and category != "all":
+            clauses.append("category = ?")
+            params.append(category)
+        params.append(int(limit))
+        sql = ("SELECT * FROM opportunities WHERE %s "
+               "ORDER BY score DESC, reward_usd DESC, uid ASC LIMIT ?"
+               % " AND ".join(clauses))
+        return self._rows(sql, tuple(params))
+
+    def count_by_status(self):
+        rows = self._rows(
+            "SELECT status, COUNT(*) AS n FROM opportunities GROUP BY status"
+        )
+        return {row["status"]: row["n"] for row in rows}
+
+    # -- scans -----------------------------------------------------------
+    def record_scan_run(self, started_at, finished_at, source_counts,
+                        new_count, updated_count, error=""):
+        self._execute(
+            "INSERT INTO scan_runs (started_at, finished_at, source_counts_json, "
+            "new_count, updated_count, error) VALUES (?, ?, ?, ?, ?, ?)",
+            (int(started_at), int(finished_at),
+             json.dumps(source_counts or {}, ensure_ascii=False),
+             int(new_count), int(updated_count), error or ""),
+        )
+
+    def latest_scan_run(self):
+        rows = self._rows(
+            "SELECT * FROM scan_runs ORDER BY started_at DESC, id DESC LIMIT 1"
+        )
+        return rows[0] if rows else None
+
+    # -- wallets ---------------------------------------------------------
+    def record_snapshot(self, chain, address, asset, balance, raw_status,
+                        error="", checked_at=None):
+        ts = int(checked_at if checked_at is not None else time.time())
+        self._execute(
+            "INSERT INTO wallet_snapshots "
+            "(checked_at, chain, address, asset, balance, raw_status, error) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (ts, chain, address, asset, float(balance or 0.0), raw_status,
+             (error or "")[:500]),
+        )
+
+    def get_latest_ok_balance(self, chain, address, asset):
+        rows = self._rows(
+            "SELECT * FROM wallet_snapshots WHERE chain = ? AND address = ? "
+            "AND asset = ? AND raw_status = 'ok' "
+            "ORDER BY checked_at DESC, id DESC LIMIT 1",
+            (chain, address, asset),
+        )
+        return rows[0] if rows else None
+
+    def prune_old_snapshots(self, keep_days=90, now_ts=None):
+        now = int(now_ts if now_ts is not None else time.time())
+        cutoff = now - int(keep_days) * 86400
+        cur = self._execute(
+            "DELETE FROM wallet_snapshots WHERE checked_at < ?", (cutoff,)
+        )
+        return cur.rowcount
+
+    def add_payout_event(self, chain, address, asset, prev_balance,
+                         new_balance, delta, detected_at=None, note=""):
+        ts = int(detected_at if detected_at is not None else time.time())
+        cur = self._execute(
+            "INSERT INTO payout_events "
+            "(detected_at, chain, address, asset, prev_balance, new_balance, "
+            "delta, notified, note) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            (ts, chain, address, asset, float(prev_balance), float(new_balance),
+             float(delta), note or ""),
+        )
+        return cur.lastrowid
+
+    def list_payout_events(self, notified=None, limit=100):
+        if notified is None:
+            sql = ("SELECT * FROM payout_events ORDER BY detected_at DESC, id DESC "
+                   "LIMIT ?")
+            params = (int(limit),)
+        else:
+            sql = ("SELECT * FROM payout_events WHERE notified = ? "
+                   "ORDER BY detected_at DESC, id DESC LIMIT ?")
+            params = (1 if notified else 0, int(limit))
+        return self._rows(sql, params)
+
+    def mark_payout_notified(self, event_id):
+        self._execute(
+            "UPDATE payout_events SET notified = 1 WHERE id = ?", (int(event_id),)
+        )
+
+    # -- meta ------------------------------------------------------------
+    def get_meta(self, key):
+        rows = self._rows("SELECT v FROM meta WHERE k = ?", (key,))
+        return rows[0]["v"] if rows else None
+
+    def set_meta(self, key, value):
+        self._execute(
+            "INSERT INTO meta (k, v) VALUES (?, ?) "
+            "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            (key, str(value)),
+        )
