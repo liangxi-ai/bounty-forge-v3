@@ -18,6 +18,10 @@ VALID_STATUSES = (
     "won", "lost", "skipped", "expired",
 )
 OPEN_STATUSES = ("discovered", "shortlisted")
+DELIVERY_STATUSES = ("drafted", "qa_failed", "precheck_failed", "submitting", "submitted", "failed")
+# "submitting" is written before the external call, so a crash can never cause a resend.
+LIVE_DELIVERY_STATUSES = ("submitting", "submitted")
+DELIVERY_FIELDS = ("opp_uid", "repo_url", "commit_sha", "submission_url", "qa_passed", "precheck_ok", "error")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS opportunities (
@@ -88,6 +92,39 @@ CREATE TABLE IF NOT EXISTS payout_events (
     delta REAL,
     notified INTEGER DEFAULT 0,
     note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rail TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    opp_uid TEXT,
+    status TEXT NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 1,
+    repo_url TEXT,
+    commit_sha TEXT,
+    submission_url TEXT,
+    qa_passed INTEGER NOT NULL DEFAULT 0,
+    precheck_ok INTEGER,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_lookup ON deliveries(rail, external_id, dry_run);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_one_live
+    ON deliveries(rail, external_id) WHERE dry_run = 0 AND status IN ('submitting', 'submitted');
+
+CREATE TABLE IF NOT EXISTS autopilot_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    rails TEXT,
+    dry_run INTEGER NOT NULL DEFAULT 1,
+    attempted INTEGER NOT NULL DEFAULT 0,
+    submitted INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT,
+    error TEXT
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -413,6 +450,84 @@ class Storage:
         self._execute(
             "UPDATE payout_events SET notified = 1 WHERE id = ?", (int(event_id),)
         )
+
+    # -- deliveries ------------------------------------------------------
+    def record_delivery(self, rail, external_id, status, dry_run=True, delivery_id=None,
+                        now_ts=None, **fields):
+        """Insert a delivery, or update ``delivery_id``, and return its id.
+
+        Raises ``sqlite3.IntegrityError`` when a live delivery already exists.
+        """
+        if status not in DELIVERY_STATUSES:
+            raise ValueError("invalid delivery status: %s" % status)
+        unknown = set(fields) - set(DELIVERY_FIELDS)
+        if unknown:
+            raise ValueError("unknown delivery fields: %s" % ", ".join(sorted(unknown)))
+        now = int(now_ts if now_ts is not None else time.time())
+        values = {k: v for k, v in fields.items() if v is not None}
+        for flag in ("qa_passed", "precheck_ok"):
+            if flag in values:
+                values[flag] = 1 if values[flag] else 0
+        if "error" in values:
+            values["error"] = str(values["error"])[:1000]
+        values.update(status=status, dry_run=1 if dry_run else 0, updated_at=now)
+        if delivery_id is not None:
+            cur = self._execute(
+                "UPDATE deliveries SET %s WHERE id = ?" % ", ".join("%s = ?" % k for k in values),
+                (*values.values(), int(delivery_id)),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(delivery_id)
+            return int(delivery_id)
+        values.update(rail=str(rail), external_id=str(external_id), created_at=now)
+        cur = self._execute(
+            "INSERT INTO deliveries (%s) VALUES (%s)"
+            % (", ".join(values), ", ".join("?" for _ in values)),
+            tuple(values.values()),
+        )
+        return cur.lastrowid
+
+    def has_delivery(self, rail, external_id, any_attempt=False):
+        """True once a real submission was made or may have been made.
+
+        ``any_attempt`` also counts confirmed runs that failed before submitting.
+        """
+        if any_attempt:
+            return bool(self._rows("SELECT 1 FROM deliveries WHERE rail = ? AND external_id = ? "
+                                   "AND dry_run = 0 LIMIT 1", (str(rail), str(external_id))))
+        return bool(self._rows(
+            "SELECT 1 FROM deliveries WHERE rail = ? AND external_id = ? AND dry_run = 0 "
+            "AND status IN (?, ?) LIMIT 1", (str(rail), str(external_id), *LIVE_DELIVERY_STATUSES)))
+
+    def count_daily_submissions(self, rail, now_ts=None):
+        """Real submissions on ``rail`` during the last 24 hours."""
+        now = int(now_ts if now_ts is not None else time.time())
+        return self._rows(
+            "SELECT COUNT(*) AS n FROM deliveries WHERE rail = ? AND dry_run = 0 "
+            "AND status IN (?, ?) AND created_at > ?",
+            (str(rail), *LIVE_DELIVERY_STATUSES, now - 86400))[0]["n"]
+
+    def list_deliveries(self, rail=None, limit=50):
+        where, params = ("WHERE rail = ? ", (str(rail),)) if rail else ("", ())
+        return self._rows("SELECT * FROM deliveries %sORDER BY id DESC LIMIT ?" % where,
+                          (*params, int(limit)))
+
+    def start_autopilot_run(self, rails, dry_run=True, now_ts=None):
+        now = int(now_ts if now_ts is not None else time.time())
+        return self._execute(
+            "INSERT INTO autopilot_runs (started_at, rails, dry_run) VALUES (?, ?, ?)",
+            (now, ",".join(rails), 1 if dry_run else 0)).lastrowid
+
+    def finish_autopilot_run(self, run_id, attempted, submitted, summary, error="", now_ts=None):
+        now = int(now_ts if now_ts is not None else time.time())
+        self._execute(
+            "UPDATE autopilot_runs SET finished_at = ?, attempted = ?, submitted = ?, "
+            "summary_json = ?, error = ? WHERE id = ?",
+            (now, int(attempted), int(submitted), _json_text(summary, "{}"),
+             str(error or "")[:1000], int(run_id)))
+
+    def list_autopilot_runs(self, limit=10):
+        return self._rows("SELECT * FROM autopilot_runs ORDER BY id DESC LIMIT ?", (int(limit),))
 
     # -- meta ------------------------------------------------------------
     def get_meta(self, key):

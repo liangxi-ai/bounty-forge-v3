@@ -6,6 +6,7 @@ training (openhands / pirten).
 """
 from __future__ import annotations
 
+import os
 import re
 
 ENGINE_PUBLIC_PRIMARY = "openhands_opus_5_6"
@@ -17,14 +18,21 @@ PUBLIC_PRIVACY = frozenset({"public", "open", ""})
 HIGH_VALUE_USD = 500.0
 
 BASE_STEPS = ("scaffold", "implement", "unit_tests")
-MULTIMODAL_STEPS = ("image", "tts", "search", "video", "blender")
+MULTIMODAL_STEPS = ("image", "tts", "search", "video", "model3d", "blender")
+MODEL3D_GATEWAY = "sculta-3d"
+SKILL_EXCERPT_CHARS = 3500
+GAME_SKILL = "wishland-game-craft"
+WEB_SKILL = "unslop"
 
 GAME_RX = re.compile(
     r"\bcanvas\b|\bwebgl\b|\bphaser\b|网页游戏|浏览器原生|可运行游戏工程|平台跳跃|卡牌|解谜"
     r"|browser[\s-]+game|platformer|puzzle|card\s+game|game\s*jam|\bgame\b|游戏", re.I)
 WEB_RX = re.compile(
     r"\bweb\s*app\b|\bfront[\s-]?end\b|前端|dashboard|数据可视化|visual\s+coding|interactive|交互", re.I)
-MODEL3D_RX = re.compile(r"\bblender\b|\b3d\b|三维|及时渲染|render(?:ing)?\s+pipeline|资产管线", re.I)
+MODEL3D_RX = re.compile(
+    r"\bblender\b|\b3d\b|三维|及时渲染|render(?:ing)?\s+pipeline|资产管线"
+    r"|\bwebgl\b|\bthree\.?js\b|\bstl\b|\bgl(?:b|tf)\b|\bcad\b|建模", re.I)
+BLENDER_RX = re.compile(r"\bblender\b", re.I)
 VIDEO_RX = re.compile(r"\bvideo\b|\bffmpeg\b|视频|转码|trailer|演示视频|demo\s+video", re.I)
 TTS_RX = re.compile(r"\btts\b|text[\s-]to[\s-]speech|配音|旁白|语音|narration|\bvoice\b", re.I)
 IMAGE_RX = re.compile(r"\bimage\b|\bart\b|美术|立绘|贴图|素材|sprite|illustration|海报", re.I)
@@ -38,7 +46,7 @@ def _text(opportunity):
         raw = {}
     parts = [
         opportunity.get("title"), opportunity.get("category"), opportunity.get("url"),
-        opportunity.get("summary"), raw.get("desc_snippet"), raw.get("tags"),
+        opportunity.get("summary"), opportunity.get("description"), raw.get("desc_snippet"), raw.get("tags"),
     ]
     return " ".join(str(p) for p in parts if p)
 
@@ -59,22 +67,67 @@ def _caps(capabilities):
         "video": _as_bool(caps.get("video")),
         "blender": _as_bool(caps.get("blender")),
         "playwright": _as_bool(caps.get("playwright")),
+        "model3d": _as_bool(caps.get("model3d")),
     }
 
 
-def _required_steps(opportunity, text):
+def wants_game(opportunity):
+    category = str(opportunity.get("category") or "").lower()
+    return category in ("game_jam", "game") or bool(GAME_RX.search(_text(opportunity)))
+
+
+def wants_web(opportunity):
+    category = str(opportunity.get("category") or "").lower()
+    return category in ("hackathon", "web") or bool(WEB_RX.search(_text(opportunity)))
+
+
+def wants_model3d(opportunity):
+    return bool(MODEL3D_RX.search(_text(opportunity)))
+
+
+def load_craft_skills(opportunity, skills_dir=None):
+    """Concise craft guidance for the solver prompt; empty when none is installed.
+
+    ``skills_dir`` (or ``LX_BOUNTY_SKILLS_DIR``) is a comma-separated directory list.
+    """
+    opportunity = opportunity if isinstance(opportunity, dict) else {}
+    names = [GAME_SKILL] if wants_game(opportunity) else []
+    if wants_web(opportunity):
+        names.append(WEB_SKILL)
+    roots = [d.strip() for d in str(skills_dir or os.environ.get("LX_BOUNTY_SKILLS_DIR") or "").split(",")
+             if d.strip()]
+    sections = []
+    for name in names:
+        for root in roots:
+            try:
+                with open(os.path.join(root, name, "SKILL.md"), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read(SKILL_EXCERPT_CHARS * 4)
+            except OSError:
+                continue
+            text = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, flags=re.S).strip()
+            if len(text) > SKILL_EXCERPT_CHARS:
+                text = text[:SKILL_EXCERPT_CHARS].rsplit("\n", 1)[0].rstrip()
+            if text:
+                sections.append(f"## Craft skill: {name}\n{text}")
+                break
+    return "\n\n".join(sections)
+
+
+def _required_steps(opportunity, text, caps):
     category = str(opportunity.get("category") or "").lower()
     steps = list(BASE_STEPS)
-    wants_game = bool(GAME_RX.search(text)) or category in ("game_jam", "game")
-    wants_web = bool(WEB_RX.search(text)) or category in ("hackathon", "web")
+    is_game, is_web = wants_game(opportunity), wants_web(opportunity)
     extras = []
-    if wants_game or wants_web or category in ("hackathon", "game_jam", "bounty"):
+    if is_game or is_web or category in ("hackathon", "game_jam", "bounty"):
         extras.append("playwright_qa")
-    if wants_game or wants_web or IMAGE_RX.search(text):
+    if is_game or is_web or IMAGE_RX.search(text):
         extras.append("image")
     if MODEL3D_RX.search(text):
-        extras.append("blender")
-    if VIDEO_RX.search(text) or wants_game:
+        extras.append("model3d")
+        # Blender stays a step of its own when the brief names it or no gateway can model.
+        if BLENDER_RX.search(text) or (caps["blender"] and not caps["model3d"]):
+            extras.append("blender")
+    if VIDEO_RX.search(text) or is_game:
         extras.append("video")
     if TTS_RX.search(text):
         extras.append("tts")
@@ -101,7 +154,7 @@ def capabilities_from_doctor(report):
     def has_tool(name):
         return bool((tools.get(name) or {}).get("available"))
 
-    return {
+    caps = {
         "openhands": has_provider("openhands"),
         "pirten": has_provider("pirten"),
         "local_forge": bool(ready.get("local_forge", has_tool("python3"))),
@@ -112,6 +165,9 @@ def capabilities_from_doctor(report):
         "blender": bool(ready.get("blender", has_tool("blender"))),
         "playwright": has_tool("node"),
     }
+    if "model3d" in ready or MODEL3D_GATEWAY in providers:
+        caps["model3d"] = bool(ready.get("model3d", has_provider(MODEL3D_GATEWAY)))
+    return caps
 
 
 def plan_execution(opportunity, capabilities, privacy_level="public"):
@@ -145,7 +201,7 @@ def plan_execution(opportunity, capabilities, privacy_level="public"):
     engine = chain[0]
 
     text = _text(opportunity)
-    steps = _required_steps(opportunity, text)
+    steps = _required_steps(opportunity, text, caps)
     multimodal = [s for s in steps if s in MULTIMODAL_STEPS]
     verification = ["unittest"]
     if "playwright_qa" in steps:
@@ -163,6 +219,8 @@ def plan_execution(opportunity, capabilities, privacy_level="public"):
             unmet.append("search")
         elif step == "video" and not caps["video"]:
             unmet.append("video")
+        elif step == "model3d" and not (caps["model3d"] or caps["blender"]):
+            unmet.append("model3d")
         elif step == "blender" and not caps["blender"]:
             unmet.append("blender")
     if "playwright_qa" in steps and not caps["playwright"]:
@@ -180,6 +238,8 @@ def plan_execution(opportunity, capabilities, privacy_level="public"):
         },
         "steps": steps,
         "multimodal": multimodal,
+        "model3d_provider": ("" if "model3d" not in steps else MODEL3D_GATEWAY if caps["model3d"]
+                             else "blender" if caps["blender"] else ""),
         "verification": verification,
         "capabilities": caps,
         "unmet_requirements": unmet,
