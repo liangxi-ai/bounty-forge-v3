@@ -11,6 +11,7 @@ import time
 
 import clawhunt_agent
 import llm_bidder
+import mogong_runner
 import publisher
 import qa_gate
 import workshop
@@ -88,7 +89,7 @@ def _is_private(problem):
     return any(problem.get(k) is True for k in ("is_private", "private", "private_repo", "confidential", "nda"))
 
 
-def _fulfill(attempt, order, client, github, llm, workdir, secret_dir):
+def _fulfill(attempt, order, client, github, llm, workdir, secret_dir, engine):
     pid, started = order["problem_id"], time.monotonic()
     calls, tokens = llm.calls, llm.tokens_used
     problem = clawhunt_agent.problem_payload(client.inspect_problem(pid))
@@ -106,7 +107,8 @@ def _fulfill(attempt, order, client, github, llm, workdir, secret_dir):
     root = workshop.workspace("orders", f"clawhunt-{pid}", workdir)
     attempt.item["workspace"] = os.path.dirname(root)
     target = {"title": title, "category": problem.get("category"), "description": problem.get("description")}
-    media = workshop.attach_media(target, root, secret_dir)
+    media = workshop.attach_media(target, root, secret_dir,
+                                  media_first=mogong_runner.should_use_claude_code(engine, secret_dir))
     attempt.item["media_errors"] = media["errors"]
     brief = {**target, "instructions": INSTRUCTIONS, "requirements": problem.get("requirements"),
              "acceptance_criteria": problem.get("acceptance_criteria"), "intent_plan": plan,
@@ -118,8 +120,10 @@ def _fulfill(attempt, order, client, github, llm, workdir, secret_dir):
     files, feedback, max_rounds = {}, None, workshop.MAX_ROUNDS
     repo_name = f"clawhunt-{workshop.slugify(pid)}-delivery"
     for final in (False, True):
-        result = workshop.build(brief, root, llm, existing=files, feedback=feedback, max_rounds=max_rounds,
-                                guard=lambda new: guard({**files, **new}))
+        result = mogong_runner.solve(engine, brief, root, llm, existing=files, feedback=feedback,
+                                     guard=lambda new: guard({**files, **new}), max_rounds=max_rounds,
+                                     secret_dir=secret_dir)
+        attempt.item["engine"] = result["engine"]
         if not result["passed"]:
             return attempt.finish("qa_failed", result["error"], qa_passed=False)
         files.update(result["files"])
@@ -161,14 +165,15 @@ def _fulfill(attempt, order, client, github, llm, workdir, secret_dir):
 
 
 def fulfill_clawhunt_orders(db, client=None, github=None, llm=None, problem_id=None, max_orders=2, confirm=False,
-                            notify_fn=None, workdir=None, secret_dir=None):
+                            notify_fn=None, workdir=None, secret_dir=None, engine="auto"):
     """Build and, with ``confirm``, deliver awarded ClawHunt orders exactly once."""
     result = {"rail": RAIL, "dry_run": not confirm, "attempted": [], "skipped": []}
     client = client or clawhunt_agent.from_env()
     llm = llm or llm_bidder.LLMClient()
     github = github or publisher.GitHubPublisher()
-    if not llm.available:
-        return {**result, "skipped_reason": "LLM not configured"}
+    problem = mogong_runner.engine_problem(engine, llm, secret_dir)
+    if problem:
+        return {**result, "skipped_reason": problem}
     if confirm and not github.authenticated:
         return {**result, "skipped_reason": "GITHUB_TOKEN is not set"}
     orders, result["errors"] = pending_orders(client)
@@ -187,7 +192,7 @@ def fulfill_clawhunt_orders(db, client=None, github=None, llm=None, problem_id=N
         known = db.get_opportunity(uid) is not None
         attempt = workshop.Attempt(db, RAIL, pid, uid if known else None, dry_run=not confirm)
         try:
-            item = _fulfill(attempt, order, client, github, llm, workdir, secret_dir)
+            item = _fulfill(attempt, order, client, github, llm, workdir, secret_dir, engine)
         except (clawhunt_agent.ClawHuntError, publisher.PublishError, llm_bidder.LLMError, OSError) as exc:
             item = attempt.fail(exc, definite=False)
         result["attempted"].append(item)
@@ -200,24 +205,27 @@ def fulfill_clawhunt_orders(db, client=None, github=None, llm=None, problem_id=N
 
 
 def run_autopilot(db, rails=RAILS, max_tasks=2, max_prs_per_day=2, min_usd=50.0, confirm=False, notify_fn=None,
-                  github=None, llm=None, workdir=None, secret_dir=None):
+                  github=None, llm=None, workdir=None, secret_dir=None, engine="auto"):
     """Run the chosen rails. One rail failing never stops the others."""
     unknown = sorted(set(rails) - set(RAILS))
     if unknown or not rails:
         raise ValueError(f"unknown rails: {', '.join(unknown) or '(none)'}; choose from {', '.join(RAILS)}")
-    common = {"confirm": confirm, "notify_fn": notify_fn, "workdir": workdir,
+    if engine not in mogong_runner.ENGINES:
+        raise ValueError(f"unknown engine: {engine}; choose from {', '.join(mogong_runner.ENGINES)}")
+    common = {"confirm": confirm, "notify_fn": notify_fn, "workdir": workdir, "engine": engine,
+              "secret_dir": secret_dir,
               "github": github or publisher.GitHubPublisher(),
               "llm": llm or llm_bidder.LLMClient(secret_dir=secret_dir)}
     jobs = []
     if "clawhunt" in rails:
-        jobs.append(("clawhunt", lambda: fulfill_clawhunt_orders(db, max_orders=max_tasks, secret_dir=secret_dir, **common)))
+        jobs.append(("clawhunt", lambda: fulfill_clawhunt_orders(db, max_orders=max_tasks, **common)))
     if "github" in rails:
         jobs.append(("github", lambda: run_github_bounty_autopilot(
             db, max_tasks=max_tasks, max_prs_per_day=max_prs_per_day, min_usd=min_usd, **common)))
     packaged = tuple(r for r in ("devto", "crypto") if r in rails)
     if packaged:
         jobs.append(("+".join(packaged), lambda: run_packager_autopilot(
-            db, rails=packaged, max_tasks=max_tasks, min_usd=min_usd, secret_dir=secret_dir, **common)))
+            db, rails=packaged, max_tasks=max_tasks, min_usd=min_usd, **common)))
     run_id = db.start_autopilot_run(rails, dry_run=not confirm)
     results, errors = {}, []
     for name, job in jobs:

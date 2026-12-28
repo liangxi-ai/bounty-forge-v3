@@ -7,6 +7,7 @@ import os
 import re
 
 import llm_bidder
+import mogong_runner
 import publisher
 import qa_gate
 import scoring
@@ -200,7 +201,7 @@ def pr_body(number, title, files, report):
     return qa_gate.redact_secrets("\n".join(lines) + "\n")
 
 
-def _solve(attempt, row, github, llm, workdir, timeout):
+def _solve(attempt, row, github, llm, workdir, timeout, engine, secret_dir):
     raw = json.loads(row["raw_json"] or "{}")
     repo, number = str(raw.get("repo") or ""), raw.get("number")
     if not repo or not number:
@@ -230,8 +231,9 @@ def _solve(attempt, row, github, llm, workdir, timeout):
     text = f"{title}\n{issue.get('body') or ''}"
     brief = {"instructions": INSTRUCTIONS, "title": title, "description": str(issue.get("body") or ""),
              "repository_files": qa_gate.list_files(root)[:TREE_ENTRIES]}
-    result = workshop.build(brief, root, llm, existing=relevant_files(root, text), guard=make_guard(root),
-                            changed_only=True)
+    result = mogong_runner.solve(engine, brief, root, llm, existing=relevant_files(root, text),
+                                 guard=make_guard(root), repo=True, secret_dir=secret_dir)
+    attempt.item["engine"] = result["engine"]
     if not result["passed"]:
         return attempt.finish("qa_failed", result["error"], qa_passed=False)
 
@@ -266,13 +268,14 @@ def _solve(attempt, row, github, llm, workdir, timeout):
 
 def run_github_bounty_autopilot(db, github=None, llm=None, max_tasks=2, max_prs_per_day=2, min_usd=50.0,
                                 confirm=False, notify_fn=None, workdir=None, now_ts=None,
-                                timeout=qa_gate.DEFAULT_TEST_TIMEOUT):
+                                timeout=qa_gate.DEFAULT_TEST_TIMEOUT, engine="auto", secret_dir=None):
     """Draft patches for eligible bounty issues; open pull requests only with ``confirm``."""
     result = {"rail": RAIL, "dry_run": not confirm, "attempted": [], "skipped": []}
     llm = llm or llm_bidder.LLMClient()
     github = github or publisher.GitHubPublisher()
-    if not llm.available:
-        return {**result, "skipped_reason": "LLM not configured"}
+    problem = mogong_runner.engine_problem(engine, llm, secret_dir)
+    if problem:
+        return {**result, "skipped_reason": problem}
     if confirm and not github.authenticated:
         return {**result, "skipped_reason": "GITHUB_TOKEN is not set"}
     for row in workshop.eligible_targets(db, (RAIL,), min_usd, now_ts=now_ts):
@@ -293,7 +296,7 @@ def run_github_bounty_autopilot(db, github=None, llm=None, max_tasks=2, max_prs_
             continue
         attempt = workshop.Attempt(db, RAIL, row["external_id"], row["uid"], dry_run=not confirm)
         try:
-            item = _solve(attempt, row, github, llm, workdir, timeout)
+            item = _solve(attempt, row, github, llm, workdir, timeout, engine, secret_dir)
         except (publisher.PublishError, llm_bidder.LLMError, OSError, ValueError) as exc:
             item = attempt.fail(exc, definite=False)
         result["attempted"].append(item)

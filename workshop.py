@@ -14,6 +14,7 @@ import scoring
 
 DEFAULT_WORKDIR = "/var/lib/lx-bounty-loop/hunts"
 MAX_ROUNDS = 3
+MEDIA_MANIFEST = "MANIFEST_MEDIA.json"
 MEDIA_KINDS = {".glb": "model_3d", ".gltf": "model_3d", ".stl": "model_3d", ".obj": "model_3d",
                ".png": "image", ".jpg": "image", ".webp": "image", ".mp4": "video_demo", ".mp3": "audio"}
 
@@ -126,31 +127,63 @@ def write_files(root, files):
             raise llm_bidder.LLMError(f"generated path conflicts with an existing one: {exc.strerror}") from exc
 
 
-def attach_media(opportunity, root, secret_dir=None):
-    """Generate the assets a brief asks for. A media failure is reported, never fatal."""
+def _media_jobs(prompt, assets, secret_dir):
+    """``{kind: call}`` for every asset the toolkit can generate."""
+    def out(name):
+        return os.path.join(assets, name)
+    return {
+        "model3d": lambda: multimodal_kit.generate_3d_model(prompt, out_dir=assets, secret_dir=secret_dir),
+        "image": lambda: multimodal_kit.generate_image(prompt, out("cover.png"), secret_dir=secret_dir),
+        "video": lambda: multimodal_kit.generate_video(prompt, out("clip.mp4"), secret_dir=secret_dir),
+        "tts": lambda: multimodal_kit.synthesize_audio(prompt, out("narration.mp3"), secret_dir=secret_dir),
+    }
+
+
+def attach_media(opportunity, root, secret_dir=None, media_first=False):
+    """Generate the assets a brief asks for. A media failure is reported, never fatal.
+
+    ``assets/MANIFEST_MEDIA.json`` records what was generated, failed or skipped.
+    ``media_first`` also makes the assets the plan merely suggests (a clip for a game),
+    and always writes the manifest, so that an engine can build around it.
+    """
     plan = craft_router.plan_execution(
         opportunity, craft_router.capabilities_from_doctor(multimodal_kit.doctor(secret_dir)))
     text = " ".join(str(opportunity.get(k) or "") for k in ("title", "description"))
     prompt = str(opportunity.get("title") or "")[:200]
-    assets, errors = os.path.join(root, "assets"), []
-    jobs = []
-    if plan["model3d_provider"] == craft_router.MODEL3D_GATEWAY:
-        jobs.append(("model3d", lambda: multimodal_kit.generate_3d_model(prompt, out_dir=assets, secret_dir=secret_dir)))
-    if "image" in plan["steps"] and plan["capabilities"]["image"]:
-        jobs.append(("image", lambda: multimodal_kit.generate_image(
-            prompt, os.path.join(assets, "cover.png"), secret_dir=secret_dir)))
-    if craft_router.VIDEO_RX.search(text) and multimodal_kit.resolve("gateway_video", secret_dir)["api_key"]:
-        jobs.append(("video", lambda: multimodal_kit.generate_video(
-            prompt, os.path.join(assets, "clip.mp4"), secret_dir=secret_dir)))
-    if "tts" in plan["steps"] and plan["capabilities"]["tts"]:
-        jobs.append(("tts", lambda: multimodal_kit.synthesize_audio(
-            prompt, os.path.join(assets, "narration.mp3"), secret_dir=secret_dir)))
-    for name, job in jobs:
+    assets, steps = os.path.join(root, "assets"), plan["steps"]
+    ready = {
+        "model3d": plan["model3d_provider"] == craft_router.MODEL3D_GATEWAY,
+        "image": plan["capabilities"]["image"],
+        "video": bool(multimodal_kit.resolve("gateway_video", secret_dir)["api_key"]),
+        "tts": plan["capabilities"]["tts"],
+    }
+    wanted = [k for k in ("model3d", "image", "video", "tts") if k in steps]
+    if "video" in wanted and not (media_first or craft_router.VIDEO_RX.search(text)):
+        wanted.remove("video")
+    jobs, errors = _media_jobs(prompt, assets, secret_dir), []
+    manifest = {"assets": [], "failed": [], "skipped": []}
+    summary = qa_gate.redact_secrets(prompt)
+    for kind in wanted:
+        if not ready[kind]:
+            manifest["skipped"].append({"kind": kind, "reason": "provider not configured"})
+            continue
         try:
-            job()
+            made = jobs[kind]()
         except (multimodal_kit.MediaError, OSError) as exc:
-            errors.append(f"{name}: {qa_gate.redact_secrets(exc)[:200]}")
-    return {"files": qa_gate.list_files(root), "errors": errors}
+            errors.append(f"{kind}: {qa_gate.redact_secrets(exc)[:200]}")
+            # The manifest ships with the deliverable, so gateway hosts and replies stay out of it.
+            status = getattr(exc, "status", None)
+            manifest["failed"].append({"kind": kind, "reason": f"HTTP {status}" if status else "generation failed"})
+            continue
+        for path in [f["path"] for f in made["files"]] if kind == "model3d" else [made["path"]]:
+            manifest["assets"].append({
+                "path": os.path.relpath(path, root).replace(os.sep, "/"), "kind": kind,
+                "provider": made["provider"], "prompt_summary": summary, "license": "self-generated"})
+    if media_first or any(manifest.values()):
+        os.makedirs(assets, exist_ok=True)
+        with open(os.path.join(assets, MEDIA_MANIFEST), "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2)
+    return {"files": qa_gate.list_files(root), "errors": errors, "manifest": manifest}
 
 
 def media_assets(root, repo_url, commit_sha, limit=9):
