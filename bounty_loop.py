@@ -17,6 +17,7 @@ import craft_router
 import delivery_engine
 import intel_bridge
 import llm_bidder
+import mogong_runner
 import multimodal_kit
 import notifier
 import qa_gate
@@ -683,7 +684,7 @@ def _cmd_autopilot(args: argparse.Namespace) -> int:
                 res = delivery_engine.run_autopilot(
                     db, rails=rails, max_tasks=args.max_tasks, max_prs_per_day=args.max_prs_per_day,
                     min_usd=args.min_usd, confirm=args.confirm, notify_fn=_notify_fn(db, args.notify),
-                    secret_dir=args.secret_dir,
+                    secret_dir=args.secret_dir, engine=args.engine,
                 )
             except ValueError as exc:
                 print(f"autopilot 失败：{exc}", file=sys.stderr)
@@ -701,6 +702,76 @@ def _cmd_autopilot(args: argparse.Namespace) -> int:
             _print_rail(rail)
         for error in res["errors"]:
             print(f"轨道异常：{error}", file=sys.stderr)
+    return code
+
+
+def _mogong_patrol(db, args):
+    """Bid on ClawHunt, then work every rail. Read-only towards the outside without ``--confirm``."""
+    notify = _notify_fn(db, args.notify)
+    client = clawhunt_agent.from_env()
+    if client.authenticated:
+        bids = clawhunt_agent.auto_bid(
+            client, max_new_bids=args.max_bids, min_budget_usd=args.min_usd, dry_run=not args.confirm,
+            bidder=llm_bidder if llm_bidder.LLMClient().available else None)
+    else:
+        bids = {"skipped_reason": "CLAWHUNT_API_KEY is not set", "submitted": [], "refined": [], "errors": []}
+    if notify and args.confirm and bids["submitted"]:
+        notify(f"墨工巡航：ClawHunt 新投 {len(bids['submitted'])} 单，精修 {len(bids['refined'])} 单")
+    work = delivery_engine.run_autopilot(
+        db, max_tasks=args.max_tasks, min_usd=args.min_usd, confirm=args.confirm, notify_fn=notify,
+        secret_dir=args.secret_dir, engine=args.engine)
+    return {"dry_run": not args.confirm, "engine": args.engine, "bids": bids, "autopilot": work}
+
+
+def _print_mogong_doctor(res: dict) -> None:
+    gateway, claude = res["gateway"], res["claude"]
+    print(f"{res['identity']} v{res['version']}：{'✅ 就绪' if res['ready'] else '❌ 未就绪'}（auto → {res['auto_engine']}）")
+    print(f"  Claude Code: {claude['path'] or '未安装'} {claude['version']}".rstrip())
+    print(f"  网关: {gateway['base_url']} 模型={gateway['model']} 密钥={'已配置' if gateway['key_configured'] else '缺失'}")
+    print(f"  沙箱用户: {res['sandbox_user'] or '无（直接子进程）'}")
+    print("  多模态: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in res["media"].items()))
+    for line in res["problems"]:
+        print(f"  ❌ {line}")
+    for line in res["warnings"]:
+        print(f"  ⚠️ {line}")
+
+
+def _cmd_mogong(args: argparse.Namespace) -> int:
+    action = args.mogong_cmd
+    if action == "doctor":
+        res = mogong_runner.doctor(args.secret_dir)
+        code = 0 if res["ready"] else 1
+    else:
+        with storage.Storage() as db:
+            if action == "status":
+                res = {
+                    "mogong": mogong_runner.doctor(args.secret_dir),
+                    "runs": db.list_autopilot_runs(limit=5),
+                    "deliveries": db.list_deliveries(limit=10),
+                    "last_24h": {rail: db.count_daily_submissions(rail) for rail in delivery_engine.RAILS},
+                }
+                code = 0
+            else:
+                res = _mogong_patrol(db, args)
+                code = 1 if res["bids"]["errors"] or res["autopilot"]["errors"] else 0
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif action == "doctor":
+        _print_mogong_doctor(res)
+    elif action == "status":
+        _print_mogong_doctor(res["mogong"])
+        print("近 24 小时正式提交：", json.dumps(res["last_24h"]))
+        for d in res["deliveries"]:
+            print(f"  {_fmt_ts(d['updated_at'])} [{d['rail']}] {d['external_id']} {d['status']}"
+                  f"{'（干跑）' if d['dry_run'] else ''} {d['submission_url'] or d['error'] or ''}".rstrip())
+    else:
+        bids = res["bids"]
+        print(f"[bids] {'干跑（未提交）' if res['dry_run'] else '正式竞标'}：{len(bids['submitted'])} 单"
+              + (f"，未执行：{bids['skipped_reason']}" if bids["skipped_reason"] else ""))
+        for rail in res["autopilot"]["rails"].values():
+            _print_rail(rail)
+        for error in [*bids["errors"], *res["autopilot"]["errors"]]:
+            print(f"异常：{error}", file=sys.stderr)
     return code
 
 
@@ -739,6 +810,7 @@ def _cmd_clawhunt(args: argparse.Namespace) -> int:
                     db, client=client, llm=llm_bidder.LLMClient(secret_dir=args.secret_dir),
                     problem_id=args.problem_id, max_orders=args.max_orders, confirm=args.confirm,
                     notify_fn=_notify_fn(db, args.notify), secret_dir=args.secret_dir,
+                    engine=args.engine,
                 )
         elif action == "watch":
             if args.notify:
@@ -999,6 +1071,7 @@ def build_parser() -> argparse.ArgumentParser:
     ch_dl = ch_sub.add_parser("deliver", help="自动完成并交付已中标订单（默认干跑）")
     ch_dl.add_argument("--problem-id", default=None)
     ch_dl.add_argument("--max-orders", type=int, default=2)
+    ch_dl.add_argument("--engine", default="auto", choices=mogong_runner.ENGINES)
     ch_dl.add_argument("--confirm", action="store_true", help="公开发布仓库并正式交付")
     ch_dl.add_argument("--notify", action="store_true")
     ch_dl.add_argument("--secret-file", default=None)
@@ -1079,6 +1152,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap_run.add_argument("--max-tasks", type=int, default=2, help="每条轨道的任务上限")
     ap_run.add_argument("--max-prs-per-day", type=int, default=2)
     ap_run.add_argument("--min-usd", type=float, default=50.0)
+    ap_run.add_argument("--engine", default="auto", choices=mogong_runner.ENGINES)
     ap_run.add_argument("--confirm", action="store_true")
     ap_run.add_argument("--notify", action="store_true")
     ap_run.add_argument("--secret-dir", default=None)
@@ -1087,6 +1161,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap_st = ap_sub.add_parser("status", help="查看交付记录与当日提交数")
     ap_st.add_argument("--json", action="store_true")
     ap_st.set_defaults(func=_cmd_autopilot)
+
+    p_mg = sub.add_parser("mogong", help="墨工：Claude Code 自主赏金智能体")
+    mg_sub = p_mg.add_subparsers(dest="mogong_cmd", required=True)
+    mg_dr = mg_sub.add_parser("doctor", help="检查 Claude Code、网关、沙箱与多模态就绪状态")
+    mg_st = mg_sub.add_parser("status", help="查看就绪状态、最近运行与交付")
+    mg_pt = mg_sub.add_parser("patrol", help="竞标并处理全部轨道一轮（默认干跑，--confirm 才对外提交）")
+    mg_pt.add_argument("--confirm", action="store_true")
+    mg_pt.add_argument("--engine", default="auto", choices=mogong_runner.ENGINES)
+    mg_pt.add_argument("--min-usd", type=float, default=50.0)
+    mg_pt.add_argument("--max-bids", type=int, default=4)
+    mg_pt.add_argument("--max-tasks", type=int, default=2, help="每条轨道的任务上限")
+    mg_pt.add_argument("--notify", action="store_true")
+    for mg in (mg_dr, mg_st, mg_pt):
+        mg.add_argument("--secret-dir", default=None)
+        mg.add_argument("--json", action="store_true")
+        mg.set_defaults(func=_cmd_mogong)
 
     p_qa = sub.add_parser("qa-check", help="对目录执行四道质量与安全检查")
     p_qa.add_argument("path")

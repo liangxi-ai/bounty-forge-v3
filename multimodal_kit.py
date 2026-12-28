@@ -21,7 +21,8 @@ from urllib.request import Request, urlopen
 
 import credentials
 
-TIMEOUT = 45
+TIMEOUT = 150
+VIDEO_TIMEOUT = 240
 DEFAULT_SUBPROCESS_TIMEOUT = 1800
 DEFAULT_ELEVENLABS_VOICE = "21m00Tcm4TlvDq8ikWAM"
 UA = "lx-bounty-loop/3.0 (multimodal toolkit)"
@@ -49,13 +50,17 @@ PROVIDERS = {
     "clawhunt": ("clawhunt", "CLAWHUNT_API_KEY", "CLAWHUNT_BASE_URL", "https://clawhunt.store", "clawhunt.json"),
     "sculta-3d": ("model3d", "LX_BOUNTY_3D_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "sculta_3d.json"),
     "gateway_image": ("image", "LX_BOUNTY_MEDIA_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
-    "gateway_video": ("video_gen", "LX_BOUNTY_MEDIA_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
+    "gateway_video": ("video_gen", "LX_BOUNTY_VIDEO_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
     "local_voice": ("audio", "LX_BOUNTY_VOICE_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_voice.json"),
 }
 PROVIDER_ALT_ENVS = {
     "sculta-3d": ("GATEWAY_3D_SECRET",),
     "gateway_image": ("LLM_API_KEY",),
     "gateway_video": ("LLM_API_KEY",),
+}
+# Environment variables that outrank the provider's secret file when its own key is unset.
+PROVIDER_PREFERRED_ENVS = {
+    "gateway_video": ("LX_BOUNTY_VIDEO_KEY", "LX_BOUNTY_MEDIA_KEY"),
 }
 PROVIDER_ALT_FILES = {
     "tavily": ("tavily_liangxi.json",),
@@ -78,6 +83,10 @@ AUDIO_MAGIC = (
 
 class MediaError(RuntimeError):
     """Raised for missing configuration, bad payloads or absent binaries."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 # ---- secret resolution -------------------------------------------------------
@@ -102,6 +111,7 @@ def resolve(name, secret_dir=None):
     if name not in PROVIDERS:
         raise MediaError(f"unknown provider: {name}")
     kind, env_key, env_base, default_base, filename = PROVIDERS[name]
+    env_key = next((e for e in PROVIDER_PREFERRED_ENVS.get(name, ()) if (os.environ.get(e) or "").strip()), env_key)
     path = _secret_path(secret_dir, filename)
     api_key = credentials.load_api_key(env_key, explicit_file=path)
     file_data = _secret_file_data(secret_dir, filename)
@@ -168,11 +178,12 @@ def _request(method, url, payload=None, headers=None, timeout=TIMEOUT, body=None
             snippet = ""
         detail = re.sub(r"\s+", " ", snippet).strip()
         host = urlsplit(url).netloc
-        raise MediaError(f"{method} {host} -> HTTP {exc.code} {detail}".strip()) from exc
-    except URLError as exc:
-        raise MediaError(f"{method} {urlsplit(url).netloc} unreachable: {exc.reason}") from exc
+        raise MediaError(f"{method} {host} -> HTTP {exc.code} {detail}".strip(), exc.code) from exc
+    except (URLError, TimeoutError, ConnectionError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise MediaError(f"{method} {urlsplit(url).netloc} unreachable: {reason}") from exc
     if status >= 400:
-        raise MediaError(f"{method} {urlsplit(url).netloc} -> HTTP {status}")
+        raise MediaError(f"{method} {urlsplit(url).netloc} -> HTTP {status}", status)
     return raw, ctype
 
 
@@ -363,9 +374,9 @@ def _await_job(conf, jobs_path, view, poll_timeout):
                                        headers=_bearer(conf)))
             view["job_id"] = view["job_id"] or job_id
             errors = 0
-        except MediaError:
+        except MediaError as exc:
             errors += 1
-            if errors >= MAX_POLL_ERRORS:
+            if exc.status == 403 or errors >= MAX_POLL_ERRORS:
                 raise
 
 
@@ -461,7 +472,7 @@ def search_3d_assets(query="", category="", limit=10, secret_dir=None):
 
 
 # ---- video generation --------------------------------------------------------
-def generate_video(prompt, out_path=None, model="wan2.2-ti2v-5b", image_url=None, poll_timeout=240,
+def generate_video(prompt, out_path=None, model="wan2.2-ti2v-5b", image_url=None, poll_timeout=VIDEO_TIMEOUT,
                    secret_dir=None):
     """Text/image-to-video through the local gateway; saved only when ``out_path`` is set."""
     text = str(prompt or "").strip()
@@ -469,12 +480,21 @@ def generate_video(prompt, out_path=None, model="wan2.2-ti2v-5b", image_url=None
         raise MediaError("prompt must not be empty")
     conf = resolve("gateway_video", secret_dir)
     if not conf["api_key"]:
-        raise MediaError("video provider not configured: set LX_BOUNTY_MEDIA_KEY or LLM_API_KEY")
+        raise MediaError("video provider not configured: set LX_BOUNTY_VIDEO_KEY, LX_BOUNTY_MEDIA_KEY or LLM_API_KEY")
     payload = {"model": model, "prompt": text}
     if image_url:
         payload["image_url"] = str(image_url)
-    view = _job_view(_post_json(conf["base_url"] + "/v1/videos/generations", payload, headers=_bearer(conf)))
-    view = _await_job(conf, "/v1/videos/jobs", view, poll_timeout)
+    try:
+        view = _job_view(_post_json(conf["base_url"] + "/v1/videos/generations", payload, headers=_bearer(conf),
+                                    timeout=VIDEO_TIMEOUT))
+        view = _await_job(conf, "/v1/videos/jobs", view, poll_timeout)
+    except MediaError as exc:
+        if exc.status != 403:
+            raise
+        raise MediaError(
+            f"video permission denied (HTTP 403): the key from {conf['key_source']} may not use model {model}. "
+            f"Grant it video access on the gateway or set LX_BOUNTY_VIDEO_KEY to a key that has it. Detail: {exc}",
+            403) from exc
     links = [url for key in ("video_url", "url", "download_url", "video", "data", "output", "files", "download_urls")
              for _, url in _file_links(view.get(key))]
     if not links:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 
 import llm_bidder
+import mogong_runner
 import publisher
 import qa_gate
 import workshop
@@ -70,21 +71,23 @@ def _publish_article(attempt, row, root, api_key, http):
                           submission_url=article["url"] or f"https://dev.to/dashboard#{article['id']}")
 
 
-def _package(db, attempt, row, github, llm, http, workdir, secret_dir):
+def _package(db, attempt, row, github, llm, http, workdir, secret_dir, engine):
     is_devto = attempt.rail == "devto"
     root = workshop.workspace(attempt.rail, row["uid"], workdir)
     out_dir = os.path.dirname(root)
     attempt.item["workspace"] = out_dir
     target = {"title": row["title"], "category": row["category"], "url": row["url"],
               "description": workshop.raw_field(row, "desc_snippet")}
-    media = workshop.attach_media(target, root, secret_dir)
+    media = workshop.attach_media(target, root, secret_dir,
+                                  media_first=mogong_runner.should_use_claude_code(engine, secret_dir))
     brief = {**target, "instructions": INSTRUCTIONS + (ARTICLE_INSTRUCTIONS if is_devto else ""),
              "available_assets": media["files"]}
 
     def guard(files):
         return "ARTICLE.md is missing" if is_devto and not files.get("ARTICLE.md", "").strip() else ""
 
-    result = workshop.build(brief, root, llm, guard=guard)
+    result = mogong_runner.solve(engine, brief, root, llm, guard=guard, secret_dir=secret_dir)
+    attempt.item["engine"] = result["engine"]
     if not result["passed"]:
         return attempt.finish("qa_failed", result["error"], qa_passed=False)
     packet = _packet(row, result["report"], workshop.wallet_lines(), media["errors"])
@@ -103,13 +106,15 @@ def _package(db, attempt, row, github, llm, http, workdir, secret_dir):
 
 
 def run_packager_autopilot(db, rails=("devto", "crypto"), github=None, llm=None, http=None, max_tasks=2,
-                           min_usd=50.0, confirm=False, notify_fn=None, workdir=None, secret_dir=None, now_ts=None):
+                           min_usd=50.0, confirm=False, notify_fn=None, workdir=None, secret_dir=None, now_ts=None,
+                           engine="auto"):
     """Package top targets; DEV.to gets an unpublished draft unless ``confirm`` is set."""
     result = {"rail": "+".join(rails), "dry_run": not confirm, "attempted": [], "skipped": []}
     llm = llm or llm_bidder.LLMClient()
     github = github or publisher.GitHubPublisher()
-    if not llm.available:
-        return {**result, "skipped_reason": "LLM not configured"}
+    problem = mogong_runner.engine_problem(engine, llm, secret_dir)
+    if problem:
+        return {**result, "skipped_reason": problem}
     rows = []
     if "crypto" in rails:
         rows += workshop.eligible_targets(db, CRYPTO_SOURCES, min_usd, now_ts=now_ts)
@@ -127,7 +132,7 @@ def run_packager_autopilot(db, rails=("devto", "crypto"), github=None, llm=None,
             continue
         attempt = workshop.Attempt(db, rail, row["external_id"], row["uid"], dry_run=not confirm)
         try:
-            item = _package(db, attempt, row, github, llm, http, workdir, secret_dir)
+            item = _package(db, attempt, row, github, llm, http, workdir, secret_dir, engine)
         except (publisher.PublishError, llm_bidder.LLMError, OSError) as exc:
             item = attempt.fail(exc, definite=False)
         result["attempted"].append(item)
