@@ -505,6 +505,50 @@ def fetch_hackernews_bounties():
         return out
     return _safe(run)
 
+# ---- make.fun (Solana USDC autonomous coding competitions) ------------------
+MAKEFUN_BASE="https://make.fun"
+
+def fetch_makefun_competitions():
+    """Active Solana USDC coding competitions on make.fun accepting submissions now."""
+    def run():
+        now=time.time(); out=[]; cursor=None; seen=set()
+        for _ in range(5):
+            url=f"{MAKEFUN_BASE}/api/competitions?status=open"
+            if cursor: url+=f"&cursor={cursor}"
+            data=_get_json(url)
+            items=(data.get("items") if isinstance(data,dict) else data) or []
+            for x in items:
+                if not isinstance(x,dict): continue
+                if x.get("demo") or x.get("resultsOut"): continue
+                slug=str(x.get("slug") or x.get("id") or "").strip()
+                if not slug or slug in seen: continue
+                seen.add(slug)
+                pub=_iso(x.get("publishedAt")); end=_iso(x.get("deadline"))
+                if pub is not None and pub>now: continue
+                if end is not None and end<=now: continue
+                reward=max(_num(x.get("potUsd")), _num(x.get("rewardAmount")))
+                if reward<=0: continue
+                fee=_num(x.get("entryFeeUsd"))
+                warns=[f"需缴纳参赛费：${fee:g} USDC"] if fee>0 else []
+                prereqs=x.get("prerequisites")
+                if prereqs: warns.append("参赛前需核对 prerequisites 依赖要求")
+                skills=[str(s) for s in (x.get("skills") or []) if s]
+                sponsor=(x.get("sponsor") or {}).get("name","") if isinstance(x.get("sponsor"),dict) else str(x.get("sponsor") or "make.fun")
+                rel_url=str(x.get("url") or f"/bounty/{slug}")
+                full_url=rel_url if rel_url.startswith("http") else f"{MAKEFUN_BASE}{rel_url if rel_url.startswith('/') else '/'+rel_url}"
+                subs=int(x.get("submissionCount") or 0)
+                desc=_clean(f"{x.get('summary') or ''} {x.get('description') or ''} {' '.join(skills)}")[:SNIPPET_MAX]
+                raw={"slug":slug,"region":"Global","ai_friendly":True,"skills":skills,
+                     "category":x.get("category") or "Coding","escrowLock":x.get("escrowLock"),
+                     "paidPlaces":x.get("paidPlaces"),"entry_count":subs,"desc_snippet":desc}
+                out.append(_base("makefun",slug,str(x.get("title") or slug),sponsor,full_url,
+                                 "bounty","crypto","USDC",reward,end,subs,0,"native_api",raw,warns))
+            cursor=data.get("next_cursor") if isinstance(data,dict) else None
+            if not cursor: break
+        return out
+    return _safe(run)
+
+
 def fetch_superteam_detail(slug):
     try:
         raw=_get_text(f"https://earn.superteam.fun/api/listings/details/{slug}")

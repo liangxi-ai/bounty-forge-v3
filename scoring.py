@@ -81,6 +81,8 @@ def score_opportunity(item, now_ts=None):
     # reaches a handful of agents, so competition is structurally thin.
     if item.get("source")=="clawhunt" and raw_obj.get("in_reach_this_run") is True and n<=35:
         s+=12; reasons.append("托管直选可自动中标 +12")
+    if item.get("source")=="makefun" and n<=30:
+        s+=10; reasons.append("make.fun链上USDC自动评测 +10")
     if str(item.get("agent_access") or "")=="native_api":
         s+=8; reasons.append("原生 API 接入 +8")
     if blind and n==0: s+=4; reasons.append("参赛人数未公开 +4")

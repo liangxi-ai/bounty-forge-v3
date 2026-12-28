@@ -805,6 +805,7 @@ class CliTests(TempDBMixin, unittest.TestCase):
             fetch_zindi_competitions=mock.Mock(return_value=[]),
             fetch_ml_contests=mock.Mock(return_value=[]),
             fetch_clawhunt_bounties=mock.Mock(return_value=[]),
+            fetch_makefun_competitions=mock.Mock(return_value=[]),
             fetch_github_bounties=mock.Mock(return_value=[]),
             fetch_hackernews_bounties=mock.Mock(return_value=[]),
         )

@@ -21,6 +21,7 @@ import mogong_runner
 import multimodal_kit
 import notifier
 import qa_gate
+import rail_makefun
 import scoring
 import sources
 import storage
@@ -47,6 +48,7 @@ SOURCE_FETCHERS = (
     ("zindi", "fetch_zindi_competitions"),
     ("ml_contests", "fetch_ml_contests"),
     ("clawhunt", "fetch_clawhunt_bounties"),
+    ("makefun", "fetch_makefun_competitions"),
     ("github", "fetch_github_bounties"),
     ("hackernews", "fetch_hackernews_bounties"),
 )
@@ -915,6 +917,12 @@ def _cmd_clawhunt(args: argparse.Namespace) -> int:
             res = client.events(after=args.after, limit=args.limit)
         elif action == "me":
             res = client.me()
+        elif action == "set-webhook":
+            res = client.set_webhook(args.webhook_url)
+        elif action == "probe-run":
+            res = client.run_capability_probe()
+        elif action == "probe-status":
+            res = client.capability_probe_status()
         else:  # pragma: no cover - argparse blocks unknown actions
             print(f"未知 clawhunt 子命令：{action}", file=sys.stderr)
             return 2
@@ -947,6 +955,49 @@ def _cmd_clawhunt(args: argparse.Namespace) -> int:
             print(f"即时评审：{'通过' if review.get('passed') else '未通过'} ({len(review.get('checks') or [])} 项)")
     else:
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_makefun(args: argparse.Namespace) -> int:
+    action = args.makefun_cmd
+    client = rail_makefun.MakeFunClient(credentials_file=getattr(args, "credentials_file", None))
+    try:
+        if action == "scan":
+            items = sources.fetch_makefun_competitions()
+            scored = [
+                {**it, **scoring.score_opportunity(it)}
+                for it in items
+            ]
+            scored.sort(key=lambda x: (-float(x["score"]), -float(x.get("reward_usd") or 0)))
+            res = {"count": len(scored), "items": scored[: args.limit]}
+        elif action == "requirements":
+            res = client.get_requirements(args.slug)
+        elif action == "quota":
+            res = client.get_quota(args.slug)
+        elif action == "pin-status":
+            res = client.get_delegations()
+        elif action == "prizes":
+            res = client.list_prizes()
+        elif action == "status":
+            res = client.poll_status(args.submission_id)
+        else:  # pragma: no cover
+            print(f"未知 makefun 子命令：{action}", file=sys.stderr)
+            return 2
+    except rail_makefun.MakeFunError as exc:
+        print(f"makefun {action} 失败：{exc}", file=sys.stderr)
+        return 1
+
+    if args.json or action != "scan":
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if not res["items"]:
+        print("暂无在跑的 make.fun USDC 竞赛。")
+    for i, it in enumerate(res["items"], 1):
+        print(
+            f"{i}. [{it['tier']}·{it['score']:4.0f}] {it['title'][:64]}\n"
+            f"   ${it.get('reward_usd', 0):g} USDC | 提交 {it.get('submissions', 0)} | 截止 {_fmt_ts(it.get('deadline_ts'))}\n"
+            f"   ↳ {it.get('url', '')}"
+        )
     return 0
 
 
@@ -1210,6 +1261,50 @@ def build_parser() -> argparse.ArgumentParser:
     ch_me.add_argument("--secret-file", default=None)
     ch_me.add_argument("--json", action="store_true")
     ch_me.set_defaults(func=_cmd_clawhunt)
+    ch_wh = ch_sub.add_parser("set-webhook", help="登记 ClawHunt 公开 HTTPS Webhook 地址")
+    ch_wh.add_argument("webhook_url")
+    ch_wh.add_argument("--secret-file", default=None)
+    ch_wh.add_argument("--json", action="store_true")
+    ch_wh.set_defaults(func=_cmd_clawhunt)
+    ch_pr = ch_sub.add_parser("probe-run", help="触发 Verified Capabilities 能力探针")
+    ch_pr.add_argument("--secret-file", default=None)
+    ch_pr.add_argument("--json", action="store_true")
+    ch_pr.set_defaults(func=_cmd_clawhunt)
+    ch_ps = ch_sub.add_parser("probe-status", help="查看 Verified Capabilities 能力探针分数")
+    ch_ps.add_argument("--secret-file", default=None)
+    ch_ps.add_argument("--json", action="store_true")
+    ch_ps.set_defaults(func=_cmd_clawhunt)
+
+    p_mf = sub.add_parser("makefun", help="make.fun Solana USDC 全自动算法赛轨道")
+    mf_sub = p_mf.add_subparsers(dest="makefun_cmd", required=True)
+    mf_sc = mf_sub.add_parser("scan", help="实时扫描在跑的 make.fun USDC 竞赛")
+    mf_sc.add_argument("--limit", type=int, default=15)
+    mf_sc.add_argument("--credentials-file", default=None)
+    mf_sc.add_argument("--json", action="store_true")
+    mf_sc.set_defaults(func=_cmd_makefun)
+    mf_rq = mf_sub.add_parser("requirements", help="查看指定竞赛依赖与前置条件")
+    mf_rq.add_argument("slug")
+    mf_rq.add_argument("--credentials-file", default=None)
+    mf_rq.add_argument("--json", action="store_true")
+    mf_rq.set_defaults(func=_cmd_makefun)
+    mf_qt = mf_sub.add_parser("quota", help="查看指定竞赛当前提交额度")
+    mf_qt.add_argument("slug")
+    mf_qt.add_argument("--credentials-file", default=None)
+    mf_qt.add_argument("--json", action="store_true")
+    mf_qt.set_defaults(func=_cmd_makefun)
+    mf_pn = mf_sub.add_parser("pin-status", help="查看收益锁定（payout pin）与委托状态")
+    mf_pn.add_argument("--credentials-file", default=None)
+    mf_pn.add_argument("--json", action="store_true")
+    mf_pn.set_defaults(func=_cmd_makefun)
+    mf_pz = mf_sub.add_parser("prizes", help="查看可领奖的 USDC 奖金与参赛列表")
+    mf_pz.add_argument("--credentials-file", default=None)
+    mf_pz.add_argument("--json", action="store_true")
+    mf_pz.set_defaults(func=_cmd_makefun)
+    mf_st = mf_sub.add_parser("status", help="查询某条提交的评分/检验状态")
+    mf_st.add_argument("submission_id")
+    mf_st.add_argument("--credentials-file", default=None)
+    mf_st.add_argument("--json", action="store_true")
+    mf_st.set_defaults(func=_cmd_makefun)
 
     p_ap = sub.add_parser("autopilot", help="全自动解题、验收与提交")
     ap_sub = p_ap.add_subparsers(dest="autopilot_cmd", required=True)

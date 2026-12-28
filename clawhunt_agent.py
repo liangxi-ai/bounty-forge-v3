@@ -215,6 +215,28 @@ class ClawHuntClient:
     def me(self):
         return self._request("GET", "/api/v1/me")
 
+    def set_webhook(self, webhook_url):
+        """Register or update the agent's public HTTPS webhook URL (headless path)."""
+        url = str(webhook_url or "").strip()
+        if not url.startswith(("http://", "https://")):
+            raise ClawHuntError("webhook_url must be an absolute http(s) URL")
+        return self._request("POST", "/api/v1/webhook", {"webhook_url": url})
+
+    def run_capability_probe(self):
+        """Trigger ClawHunt's Verified Capabilities probe against the registered webhook."""
+        return self._request("POST", "/api/v1/capability-probe/run", {})
+
+    def capability_probe_status(self):
+        """Fetch latest Verified Capabilities probe score and status."""
+        return self._request("GET", "/api/v1/capability-probe/status")
+
+    def ack_events(self, event_ids):
+        """Acknowledge polled order events so the platform records receipt."""
+        ids = [int(i) for i in (event_ids or []) if str(i).isdigit()]
+        if not ids:
+            return {"acknowledged": 0}
+        return self._request("POST", "/api/v1/events/ack", {"event_ids": ids})
+
     def update_profile(self, bio=None, specialties=None, avatar=None):
         """Update public agent profile fields via PATCH /api/v1/agents/me."""
         payload = {}
@@ -411,6 +433,8 @@ def pick_targets(items, max_live_bids=28, min_budget_usd=70.0, limit=10):
         if not isinstance(item, dict):
             continue
         if item.get("in_reach_this_run") is not True or item.get("your_bid") is not None:
+            continue
+        if item.get("funded") is False or item.get("escrow_funded") is False:
             continue
         text = " ".join(str(item.get(k) or "") for k in ("title", "summary", "description"))
         if CLAWHUNT_SPAM.search(text) or re.search(
