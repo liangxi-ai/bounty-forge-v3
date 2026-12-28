@@ -529,7 +529,7 @@ def fetch_makefun_competitions():
                 reward=max(_num(x.get("potUsd")), _num(x.get("rewardAmount")))
                 if reward<=0: continue
                 fee=_num(x.get("entryFeeUsd"))
-                warns=[f"需缴纳参赛费：${fee:g} USDC"] if fee>0 else []
+                warns=[f"entry fee of ${fee:g} USDC（需先付参赛费）"] if fee>0 else []
                 prereqs=x.get("prerequisites")
                 if prereqs: warns.append("参赛前需核对 prerequisites 依赖要求")
                 skills=[str(s) for s in (x.get("skills") or []) if s]

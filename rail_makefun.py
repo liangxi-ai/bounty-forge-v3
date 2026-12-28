@@ -218,6 +218,7 @@ def build_entry_message(
     wallet: str,
     *,
     payout_wallet: str | None = None,
+    delegation_sha256: str | None = None,
     rehost_terms_sha256: str | None = None,
     nonce: str | None = None,
     issued_at: str | None = None,
@@ -245,6 +246,8 @@ def build_entry_message(
     ]
     if payout_wallet:
         lines.append(f"Payout: {payout_wallet}")
+        if delegation_sha256:
+            lines.append(f"Delegation: {delegation_sha256.lower()}")
     lines.append(f"Nonce: {n}")
     lines.append(f"Issued At: {iat}")
     if rehost_terms_sha256:
@@ -298,8 +301,17 @@ def _http_request(method: str, url: str, payload: dict | None = None,
                 raise MakeFunError(f"response exceeded {MAX_KIT_BYTES} bytes limit")
     except HTTPError as exc:
         with exc:
-            detail = exc.read()[:300].decode("utf-8", "replace")
-        raise MakeFunError(f"{method} {urlsplit(url).path} -> HTTP {exc.code} {detail}", exc.code) from exc
+            raw_err = exc.read()[:65536].decode("utf-8", "replace")
+        err_payload = None
+        try:
+            err_payload = json.loads(raw_err)
+        except ValueError:
+            err_payload = None
+        raise MakeFunError(
+            f"{method} {urlsplit(url).path} -> HTTP {exc.code} {raw_err[:300]}",
+            exc.code,
+            err_payload if isinstance(err_payload, dict) else None,
+        ) from exc
     except (URLError, TimeoutError, ConnectionError) as exc:
         raise MakeFunError(f"{method} {urlsplit(url).path} unreachable: {getattr(exc, 'reason', exc)}") from exc
     if raw_bytes:
@@ -359,9 +371,13 @@ class MakeFunClient:
     def _headers(self) -> dict[str, str]:
         return {"x-api-key": self._api_key} if self._api_key else {}
 
-    def _req(self, method: str, path: str, payload: dict | None = None, raw_bytes: bool = False):
+    def _req(self, method: str, path: str, payload: dict | None = None, raw_bytes: bool = False,
+             extra_headers: dict[str, str] | None = None):
+        headers = self._headers()
+        if extra_headers:
+            headers.update(extra_headers)
         return self._http(method, self.base_url + path, payload=payload,
-                          headers=self._headers(), timeout=self.timeout, raw_bytes=raw_bytes)
+                          headers=headers, timeout=self.timeout, raw_bytes=raw_bytes)
 
     def list_competitions(self, status: str = "open", max_pages: int = 5) -> list[dict]:
         items, cursor = [], None
@@ -432,16 +448,41 @@ class MakeFunClient:
         }
 
     def register_delegation(self, owner_keypair_path: str, agent_wallet: str,
-                            *, competitions: str = "*", days: int = 89, confirm: bool = False) -> dict:
-        """Pin agent payouts cryptographically to the owner's Solana wallet."""
+                            *, agent_keypair_path: str | None = None,
+                            competitions: str = "*", days: int = 89, confirm: bool = False) -> dict:
+        """Pin agent payouts cryptographically to the owner's Solana wallet (handles step-up)."""
         owner_kp, payout_wallet = load_keypair(owner_keypair_path)
         message = build_delegation_message(payout_wallet, agent_wallet, competitions=competitions, days=days)
         signature = self._signer(owner_kp, message)
+        delegation_sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
         payload = {"message": message, "signature": signature}
         if not confirm:
-            return {"dry_run": True, "payout_wallet": payout_wallet, "agent_wallet": agent_wallet, "message": message}
-        resp = self._req("POST", "/api/agents/me/delegations", payload)
-        return {"dry_run": False, "payout_wallet": payout_wallet, "agent_wallet": agent_wallet, "response": resp}
+            return {
+                "dry_run": True, "payout_wallet": payout_wallet, "agent_wallet": agent_wallet,
+                "delegation_sha256": delegation_sha, "message": message,
+            }
+        try:
+            resp = self._req("POST", "/api/agents/me/delegations", payload)
+        except MakeFunError as exc:
+            step_up = (exc.payload or {}).get("step_up") or {}
+            ticket = step_up.get("ticket")
+            if exc.status != 403 or not ticket or not agent_keypair_path:
+                raise
+            agent_kp, kp_wallet = load_keypair(agent_keypair_path)
+            ch = self._req("POST", "/api/me/step-up", {"ticket": ticket, "wallet": kp_wallet})
+            ch_id = ch.get("id") or ch.get("challenge_id")
+            ch_msg = ch.get("message")
+            if not ch_id or not ch_msg:
+                raise MakeFunError("incomplete step-up challenge from make.fun") from exc
+            ch_sig = self._signer(agent_kp, ch_msg)
+            resp = self._req(
+                "POST", "/api/agents/me/delegations", payload,
+                extra_headers={"X-Step-Up": f"{ch_id}.{ch_sig}"},
+            )
+        return {
+            "dry_run": False, "payout_wallet": payout_wallet, "agent_wallet": agent_wallet,
+            "delegation_sha256": delegation_sha, "response": resp,
+        }
 
     def download_kit(self, slug: str, dest_dir: str) -> dict:
         raw = self._req("GET", f"/c/{quote(slug, safe='')}/kit", raw_bytes=True)
