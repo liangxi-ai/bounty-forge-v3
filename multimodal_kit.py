@@ -14,8 +14,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 import credentials
@@ -25,6 +26,14 @@ DEFAULT_SUBPROCESS_TIMEOUT = 1800
 DEFAULT_ELEVENLABS_VOICE = "21m00Tcm4TlvDq8ikWAM"
 UA = "lx-bounty-loop/3.0 (multimodal toolkit)"
 LOCAL_TOOLS = ("ffmpeg", "blender", "node", "python3")
+DEFAULT_GW_BASE = "http://127.0.0.1:8787"
+POLL_INTERVAL = 3.0
+MAX_POLL_ERRORS = 3
+GATEWAY_IMAGE_MODELS = ("z-image-turbo", "flux-1-schnell")
+GATEWAY_TTS_MODELS = ("seed-tts-2.0", "tts-1")
+AUDIO_PROVIDERS = ("local_voice", "fish_audio", "elevenlabs")
+JOB_DONE = frozenset({"completed", "complete", "succeeded", "success", "done", "ready", "finished"})
+JOB_FAILED = frozenset({"failed", "error", "cancelled", "canceled", "expired", "rejected"})
 
 # name -> (kind, env key, env base url, default base url, secret file name)
 PROVIDERS = {
@@ -38,11 +47,20 @@ PROVIDERS = {
     "openhands": ("compute", "OPENHANDS_API_KEY", "OPENHANDS_BASE_URL", "https://app.all-hands.dev", "openhands.json"),
     "pirten": ("compute", "PIRTEN_API_KEY", "PIRTEN_BASE_URL", "https://api.pirten.com", "pirten.json"),
     "clawhunt": ("clawhunt", "CLAWHUNT_API_KEY", "CLAWHUNT_BASE_URL", "https://clawhunt.store", "clawhunt.json"),
+    "sculta-3d": ("model3d", "LX_BOUNTY_3D_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "sculta_3d.json"),
+    "gateway_image": ("image", "LX_BOUNTY_MEDIA_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
+    "gateway_video": ("video_gen", "LX_BOUNTY_MEDIA_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
+    "local_voice": ("audio", "LX_BOUNTY_VOICE_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_voice.json"),
+}
+PROVIDER_ALT_ENVS = {
+    "sculta-3d": ("GATEWAY_3D_SECRET",),
+    "gateway_image": ("LLM_API_KEY",),
+    "gateway_video": ("LLM_API_KEY",),
 }
 PROVIDER_ALT_FILES = {
     "tavily": ("tavily_liangxi.json",),
 }
-KIND_ORDER = ("image", "audio", "search", "scrape", "compute", "clawhunt")
+KIND_ORDER = ("image", "audio", "search", "scrape", "compute", "clawhunt", "model3d", "video_gen")
 
 IMAGE_MAGIC = (
     (b"\x89PNG\r\n\x1a\n", "image/png"),
@@ -97,6 +115,12 @@ def resolve(name, secret_dir=None):
                 file_data = _secret_file_data(secret_dir, alt)
                 key_src = credentials.key_source(env_key, explicit_file=alt_path)
                 break
+    if not api_key:
+        for alt_env in PROVIDER_ALT_ENVS.get(name, ()):
+            api_key = credentials.load_api_key(alt_env)
+            if api_key:
+                key_src = credentials.key_source(alt_env)
+                break
     raw_base = (
         (os.environ.get(env_base) or "").strip()
         or str(
@@ -111,6 +135,8 @@ def resolve(name, secret_dir=None):
     ).rstrip("/")
     if name == "tavily" and raw_base.endswith("/search"):
         raw_base = raw_base[:-len("/search")]
+    if env_base == "LX_BOUNTY_GW_BASE" and raw_base.endswith("/v1"):
+        raw_base = raw_base[:-len("/v1")]
     return {
         "name": name,
         "kind": kind,
@@ -121,8 +147,7 @@ def resolve(name, secret_dir=None):
 
 
 # ---- HTTP helpers (single choke point for mocking) ---------------------------
-def _request(method, url, payload=None, headers=None, timeout=TIMEOUT):
-    body = None
+def _request(method, url, payload=None, headers=None, timeout=TIMEOUT, body=None):
     hdrs = {"User-Agent": UA, "Accept": "application/json, text/html, */*"}
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -170,6 +195,15 @@ def _post_bytes(url, payload, headers=None, timeout=TIMEOUT):
 
 def _get_bytes(url, headers=None, timeout=TIMEOUT):
     return _request("GET", url, headers=headers, timeout=timeout)
+
+
+def _get_json(url, headers=None, timeout=TIMEOUT):
+    raw, _ = _request("GET", url, headers=headers, timeout=timeout)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except ValueError as exc:
+        raise MediaError(f"non-JSON response from {urlsplit(url).netloc}") from exc
+    return data if isinstance(data, dict) else {"items": data}
 
 
 def _get_text(url, headers=None, timeout=TIMEOUT):
@@ -272,6 +306,7 @@ def doctor(secret_dir=None):
     ready["local_forge"] = bool(tools["python3"]["available"])
     ready["video"] = bool(tools["ffmpeg"]["available"])
     ready["blender"] = bool(tools["blender"]["available"])
+    ready["local_voice"] = providers["local_voice"]["ready"]
     return {
         "generated_at": int(time.time()),
         "providers": providers,
@@ -280,19 +315,192 @@ def doctor(secret_dir=None):
     }
 
 
-# ---- image -------------------------------------------------------------------
-def generate_image(prompt, out_path, model="gpt-image-2.6-flare", size="1024x1024", secret_dir=None):
-    """Generate one image via an OpenAI-compatible ``/v1/images/generations`` call."""
+# ---- gateway helpers ---------------------------------------------------------
+def _bearer(conf):
+    return {"Authorization": "Bearer " + conf["api_key"]}
+
+
+def _download(conf, url):
+    """Fetch a generated file; the key is only sent back to the provider's own origin."""
+    target = urljoin(conf["base_url"] + "/", str(url))
+    ours, theirs = urlsplit(conf["base_url"]), urlsplit(target)
+    if theirs.scheme not in ("http", "https"):
+        raise MediaError("provider returned a non-http download url")
+    same_origin = (ours.scheme, ours.netloc) == (theirs.scheme, theirs.netloc)
+    blob, _ = _get_bytes(target, headers=_bearer(conf) if same_origin else None)
+    if not blob:
+        raise MediaError(f"empty download from {theirs.netloc}")
+    return blob
+
+
+def _job_view(payload):
+    """Flatten ``{"job": {...}}`` style envelopes around an asynchronous job."""
+    view = dict(payload)
+    for key in ("data", "job", "result", "asset"):
+        if isinstance(payload.get(key), dict):
+            view.update(payload[key])
+    view["job_id"] = str(view.get("job_id") or payload.get("id") or view.get("id") or "")
+    view["status"] = str(view.get("status") or view.get("state") or "").lower()
+    return view
+
+
+def _await_job(conf, jobs_path, view, poll_timeout):
+    """Poll until the job settles. An absent status means the response was final."""
+    deadline = time.monotonic() + float(poll_timeout)
+    job_id, errors = view["job_id"], 0
+    while True:
+        if view["status"] in JOB_FAILED:
+            raise MediaError(f"job {job_id} {view['status']}: {_tail(view.get('error') or view.get('message'))}")
+        if view["status"] in JOB_DONE or not view["status"]:
+            return view
+        if not job_id:
+            raise MediaError(f"gateway returned status {view['status']} without a job id")
+        if time.monotonic() >= deadline:
+            raise MediaError(f"job {job_id} still {view['status']} after {poll_timeout:g}s")
+        time.sleep(POLL_INTERVAL)
+        try:
+            view = _job_view(_get_json(f"{conf['base_url']}{jobs_path}/{quote(job_id, safe='')}",
+                                       headers=_bearer(conf)))
+            view["job_id"] = view["job_id"] or job_id
+            errors = 0
+        except MediaError:
+            errors += 1
+            if errors >= MAX_POLL_ERRORS:
+                raise
+
+
+def _file_links(value, name=""):
+    """``(name, url)`` pairs from the string, list and dict shapes a gateway may use."""
+    if isinstance(value, str):
+        return [(name, value)] if value.startswith(("http://", "https://", "/")) else []
+    if isinstance(value, list):
+        return [link for entry in value for link in _file_links(entry)]
+    if isinstance(value, dict):
+        url = value.get("url") or value.get("download_url")
+        if isinstance(url, str):
+            return _file_links(url, str(value.get("name") or value.get("filename") or name))
+        return [link for key, entry in value.items() for link in _file_links(entry, str(key))]
+    return []
+
+
+def _safe_filename(name, url, index):
+    from_url = os.path.basename(unquote(urlsplit(url).path))
+    base = os.path.basename(str(name or "").replace("\\", "/"))
+    if not os.path.splitext(base)[1]:
+        base = from_url if os.path.splitext(from_url)[1] else base or from_url
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).lstrip(".")
+    return base or f"asset_{index}"
+
+
+# ---- 3d models ---------------------------------------------------------------
+def generate_3d_model(prompt, out_dir=None, category=None, wait=True, poll_timeout=180, secret_dir=None):
+    """Create a 3D asset through the local ``sculta-3d`` gateway."""
+    text = str(prompt or "").strip()[:200].strip()
+    if len(text) < 2:
+        raise MediaError("3d prompt must be 2..200 characters")
+    conf = resolve("sculta-3d", secret_dir)
+    if not conf["api_key"]:
+        raise MediaError("3d provider not configured: set LX_BOUNTY_3D_KEY or GATEWAY_3D_SECRET")
+    payload = {"prompt": text, "wait": bool(wait)}
+    if category:
+        payload["category"] = str(category)
+    view = _job_view(_post_json(conf["base_url"] + "/v1/3d/generations", payload, headers=_bearer(conf),
+                                timeout=float(poll_timeout) + 15 if wait else TIMEOUT))
+    if wait:
+        view = _await_job(conf, "/v1/3d/jobs", view, poll_timeout)
+    links = {}
+    for key in ("download_urls", "files", "model_url", "preview_url"):
+        for name, url in _file_links(view.get(key), key if key.endswith("_url") else ""):
+            links.setdefault(urljoin(conf["base_url"] + "/", url), name)
+    files = []
+    if out_dir and links and (wait or view["status"] in JOB_DONE):
+        used = set()
+        for index, (url, name) in enumerate(links.items(), 1):
+            filename = _safe_filename(name, url, index)
+            if filename in used:
+                filename = f"{index}_{filename}"
+            used.add(filename)
+            path, blob = os.path.join(out_dir, filename), _download(conf, url)
+            _write_bytes(path, blob)
+            files.append({"name": filename, "path": path, "bytes": len(blob)})
+    if wait and not links:
+        raise MediaError("3d gateway finished without any downloadable file")
+    return {
+        "job_id": view["job_id"],
+        "status": view["status"] or "completed",
+        "asset_id": str(view.get("asset_id") or ""),
+        "files": files,
+        "download_urls": list(links),
+        "provider": "sculta-3d",
+    }
+
+
+def search_3d_assets(query="", category="", limit=10, secret_dir=None):
+    """List existing assets on the local 3D gateway."""
+    conf = resolve("sculta-3d", secret_dir)
+    if not conf["api_key"]:
+        raise MediaError("3d provider not configured: set LX_BOUNTY_3D_KEY or GATEWAY_3D_SECRET")
+    params = {"q": str(query or "").strip(), "category": str(category or "").strip(),
+              "limit": max(1, int(limit or 1))}
+    resp = _get_json(conf["base_url"] + "/v1/3d/assets?" + urlencode({k: v for k, v in params.items() if v}),
+                     headers=_bearer(conf))
+    items = resp.get("assets") or resp.get("items") or resp.get("data") or []
+    if isinstance(items, dict):
+        items = items.get("assets") or items.get("items") or []
+    return [
+        {
+            "asset_id": str(a.get("asset_id") or a.get("id") or ""),
+            "title": str(a.get("title") or a.get("name") or a.get("prompt") or ""),
+            "category": str(a.get("category") or ""),
+            "download_urls": [urljoin(conf["base_url"] + "/", url)
+                              for key in ("download_urls", "files", "model_url", "url")
+                              for _, url in _file_links(a.get(key))],
+        }
+        for a in items if isinstance(a, dict)
+    ][:params["limit"]]
+
+
+# ---- video generation --------------------------------------------------------
+def generate_video(prompt, out_path=None, model="wan2.2-ti2v-5b", image_url=None, poll_timeout=240,
+                   secret_dir=None):
+    """Text/image-to-video through the local gateway; saved only when ``out_path`` is set."""
     text = str(prompt or "").strip()
     if not text:
         raise MediaError("prompt must not be empty")
-    conf = resolve("mengmaai", secret_dir)
+    conf = resolve("gateway_video", secret_dir)
     if not conf["api_key"]:
-        raise MediaError("image provider not configured: set MENGMA_API_KEY or --secret-dir")
+        raise MediaError("video provider not configured: set LX_BOUNTY_MEDIA_KEY or LLM_API_KEY")
+    payload = {"model": model, "prompt": text}
+    if image_url:
+        payload["image_url"] = str(image_url)
+    view = _job_view(_post_json(conf["base_url"] + "/v1/videos/generations", payload, headers=_bearer(conf)))
+    view = _await_job(conf, "/v1/videos/jobs", view, poll_timeout)
+    links = [url for key in ("video_url", "url", "download_url", "video", "data", "output", "files", "download_urls")
+             for _, url in _file_links(view.get(key))]
+    if not links:
+        raise MediaError("video gateway finished without a video url")
+    result = {
+        "job_id": view["job_id"], "status": view["status"] or "completed", "model": model,
+        "provider": "gateway_video", "url": urljoin(conf["base_url"] + "/", links[0]),
+        "path": "", "bytes": 0, "media_type": "",
+    }
+    if out_path:
+        blob = _download(conf, links[0])
+        media_type = "video/mp4" if blob[4:8] == b"ftyp" else \
+            "video/webm" if blob.startswith(b"\x1aE\xdf\xa3") else ""
+        if not media_type:
+            raise MediaError("video payload failed magic-byte verification")
+        _write_bytes(out_path, blob)
+        result.update(path=out_path, bytes=len(blob), media_type=media_type)
+    return result
+
+
+# ---- image -------------------------------------------------------------------
+def _image_from(conf, model, prompt, size):
     resp = _post_json(
         conf["base_url"] + "/v1/images/generations",
-        {"model": model, "prompt": text, "size": size, "n": 1},
-        headers={"Authorization": "Bearer " + conf["api_key"]},
+        {"model": model, "prompt": prompt, "size": size, "n": 1},
+        headers=_bearer(conf),
     )
     data = resp.get("data")
     first = data[0] if isinstance(data, list) and data else None
@@ -305,33 +513,80 @@ def generate_image(prompt, out_path, model="gpt-image-2.6-flare", size="1024x102
         except (ValueError, TypeError) as exc:
             raise MediaError("image provider returned invalid base64") from exc
     elif first.get("url"):
-        blob, _ = _get_bytes(str(first["url"]), headers={"Authorization": "Bearer " + conf["api_key"]})
+        blob = _download(conf, first["url"])
     if not blob:
         raise MediaError("image provider returned neither b64_json nor url")
     media_type = _image_media_type(blob)
     if not media_type:
         raise MediaError("image payload failed magic-byte verification")
-    _write_bytes(out_path, blob)
-    return {
-        "path": out_path,
-        "bytes": len(blob),
-        "media_type": media_type,
-        "model": model,
-        "provider": "mengmaai",
-        "revised_prompt": str(first.get("revised_prompt") or ""),
-    }
+    return blob, media_type, str(first.get("revised_prompt") or "")
+
+
+def generate_image(prompt, out_path, model="gpt-image-2.6-flare", size="1024x1024", secret_dir=None):
+    """Generate one image: mengmaai first, then the local gateway's own models."""
+    text = str(prompt or "").strip()
+    if not text:
+        raise MediaError("prompt must not be empty")
+    routes = [("gateway_image", m) for m in GATEWAY_IMAGE_MODELS]
+    if model in GATEWAY_IMAGE_MODELS:
+        routes.sort(key=lambda r: r[1] != model)
+    else:
+        routes.insert(0, ("mengmaai", model))
+    errors, attempted = [], False
+    for provider, name in routes:
+        conf = resolve(provider, secret_dir)
+        if not conf["api_key"]:
+            continue
+        attempted = True
+        try:
+            blob, media_type, revised = _image_from(conf, name, text, size)
+        except MediaError as exc:
+            errors.append(f"{provider}/{name}: {exc}")
+            continue
+        _write_bytes(out_path, blob)
+        return {
+            "path": out_path,
+            "bytes": len(blob),
+            "media_type": media_type,
+            "model": name,
+            "provider": provider,
+            "revised_prompt": revised,
+        }
+    if not attempted:
+        raise MediaError("image provider not configured: set MENGMA_API_KEY, LX_BOUNTY_MEDIA_KEY or --secret-dir")
+    raise MediaError("image generation failed: " + "; ".join(errors))
 
 
 # ---- audio -------------------------------------------------------------------
+def _local_speech(conf, text, voice_id):
+    errors = []
+    for model in GATEWAY_TTS_MODELS:
+        payload = {"model": model, "input": text, "response_format": "mp3"}
+        voice = voice_id or ("alloy" if model == "tts-1" else "")
+        if voice:
+            payload["voice"] = voice
+        try:
+            blob, ctype = _post_bytes(conf["base_url"] + "/v1/audio/speech", payload, headers=_bearer(conf))
+            if _audio_media_type(blob, ctype):
+                return blob, ctype
+            errors.append(f"{model}: non-audio payload")
+        except MediaError as exc:
+            errors.append(f"{model}: {exc}")
+    raise MediaError("; ".join(errors))
+
+
 def synthesize_audio(text, out_path, provider="auto", voice_id=None, secret_dir=None):
-    """TTS via fish_audio with an elevenlabs fallback; writes mp3/ogg audio."""
+    """TTS via the local voice gateway, fish_audio, then elevenlabs."""
     body = str(text or "").strip()
     if not body:
         raise MediaError("text must not be empty")
-    order = ["fish_audio", "elevenlabs"] if provider == "auto" else [str(provider)]
+    order = list(AUDIO_PROVIDERS) if provider == "auto" else [str(provider)]
+    if provider == "auto" and voice_id:
+        # Existing voice ids belong to the hosted providers.
+        order = [*order[1:], order[0]]
     attempted, errors = 0, []
     for name in order:
-        if name not in ("fish_audio", "elevenlabs"):
+        if name not in AUDIO_PROVIDERS:
             raise MediaError(f"unknown audio provider: {name}")
         conf = resolve(name, secret_dir)
         if not conf["api_key"]:
@@ -339,7 +594,9 @@ def synthesize_audio(text, out_path, provider="auto", voice_id=None, secret_dir=
             continue
         attempted += 1
         try:
-            if name == "fish_audio":
+            if name == "local_voice":
+                blob, ctype = _local_speech(conf, body, voice_id)
+            elif name == "fish_audio":
                 payload = {"text": body, "format": "mp3", "mp3_bitrate": 128}
                 if voice_id:
                     payload["reference_id"] = voice_id
@@ -365,13 +622,44 @@ def synthesize_audio(text, out_path, provider="auto", voice_id=None, secret_dir=
                 "bytes": len(blob),
                 "media_type": media_type,
                 "provider": name,
-                "voice_id": voice_id or ("" if name == "fish_audio" else DEFAULT_ELEVENLABS_VOICE),
+                "voice_id": voice_id or (DEFAULT_ELEVENLABS_VOICE if name == "elevenlabs" else ""),
             }
         except MediaError as exc:
             errors.append(f"{name}: {exc}")
     if not attempted:
-        raise MediaError("no audio provider configured: set FISH_AUDIO_API_KEY or ELEVENLABS_API_KEY")
+        raise MediaError("no audio provider configured: set LX_BOUNTY_VOICE_KEY, FISH_AUDIO_API_KEY or ELEVENLABS_API_KEY")
     raise MediaError("audio synthesis failed: " + "; ".join(errors))
+
+
+def transcribe_audio(audio_path, model="whisper-1", language=None, secret_dir=None):
+    """Speech to text through the local voice gateway."""
+    if not os.path.isfile(audio_path):
+        raise MediaError(f"audio file not found: {audio_path}")
+    conf = resolve("local_voice", secret_dir)
+    if not conf["api_key"]:
+        raise MediaError("voice provider not configured: set LX_BOUNTY_VOICE_KEY")
+    with open(audio_path, "rb") as fh:
+        blob = fh.read()
+    boundary = uuid.uuid4().hex
+    fields = {"model": model, "response_format": "json"}
+    if language:
+        fields["language"] = str(language)
+    head = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                   for k, v in fields.items())
+    filename = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(audio_path))
+    head += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+             "Content-Type: application/octet-stream\r\n\r\n")
+    raw, _ = _request("POST", conf["base_url"] + "/v1/audio/transcriptions",
+                      headers={**_bearer(conf), "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                      body=head.encode("utf-8") + blob + f"\r\n--{boundary}--\r\n".encode("ascii"))
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise MediaError("voice gateway returned non-JSON") from exc
+    text = data.get("text") if isinstance(data, dict) else None
+    if not isinstance(text, str):
+        raise MediaError("voice gateway returned no transcript")
+    return {"text": text.strip(), "model": model, "provider": "local_voice", "path": audio_path}
 
 
 # ---- search ------------------------------------------------------------------

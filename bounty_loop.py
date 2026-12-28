@@ -14,9 +14,12 @@ from datetime import datetime, timedelta, timezone
 
 import clawhunt_agent
 import craft_router
+import delivery_engine
 import intel_bridge
+import llm_bidder
 import multimodal_kit
 import notifier
+import qa_gate
 import scoring
 import sources
 import storage
@@ -586,6 +589,21 @@ def _cmd_media(args: argparse.Namespace) -> int:
             )
         elif action == "scrape":
             res = multimodal_kit.scrape_url(args.url, secret_dir=secret_dir)
+        elif action == "model3d":
+            res = multimodal_kit.generate_3d_model(
+                args.prompt, out_dir=args.out_dir, category=args.category, wait=not args.no_wait,
+                secret_dir=secret_dir,
+            )
+        elif action == "assets3d":
+            res = multimodal_kit.search_3d_assets(
+                args.query, category=args.category or "", limit=args.limit, secret_dir=secret_dir
+            )
+        elif action == "video":
+            res = multimodal_kit.generate_video(
+                args.prompt, out_path=args.out, model=args.model, image_url=args.image_url, secret_dir=secret_dir
+            )
+        elif action == "transcribe":
+            res = multimodal_kit.transcribe_audio(args.audio, secret_dir=secret_dir)
         else:  # pragma: no cover - argparse blocks unknown actions
             print(f"未知 media 子命令：{action}", file=sys.stderr)
             return 2
@@ -615,7 +633,85 @@ def _cmd_media(args: argparse.Namespace) -> int:
     elif action == "scrape":
         print(f"{res['url']}（{res['provider']}）")
         print((res.get("text") or res.get("markdown") or "")[:2000])
+    elif action == "model3d":
+        print(f"3D 任务 {res['job_id'] or '-'}：{res['status']}（资产 {res['asset_id'] or '-'}）")
+        for line in [f["path"] for f in res["files"]] or res["download_urls"]:
+            print(f"  {line}")
+    elif action == "assets3d":
+        if not res:
+            print("未找到 3D 资产。")
+        for i, asset in enumerate(res, 1):
+            print(f"{i}. [{asset['category'] or '-'}] {asset['title']} ({asset['asset_id']})")
+    elif action == "video":
+        print(f"视频任务 {res['job_id'] or '-'}：{res['status']} → {res['path'] or res['url']}")
+    elif action == "transcribe":
+        print(res["text"])
     return 0
+
+
+def _notify_fn(db, enabled):
+    if not enabled:
+        return None
+    ntf = notifier.Notifier(db)
+    return lambda text: ntf.notify(text, urgent=True)
+
+
+def _print_rail(res: dict) -> None:
+    mode = "干跑（未对外提交）" if res["dry_run"] else "正式提交"
+    print(f"[{res['rail']}] {mode}：处理 {len(res['attempted'])} | 跳过 {len(res['skipped'])}")
+    if res.get("skipped_reason"):
+        print(f"  未执行：{res['skipped_reason']}")
+    for item in res["attempted"]:
+        print(f"  - {item['id']}: {item['status']} {item.get('submission_url') or item.get('workspace') or ''}".rstrip())
+        if item["error"]:
+            print(f"    {item['error'][:300]}")
+    for error in res.get("errors") or []:
+        print(f"  ! {error}")
+
+
+def _cmd_autopilot(args: argparse.Namespace) -> int:
+    with storage.Storage() as db:
+        if args.autopilot_cmd == "status":
+            res = {
+                "runs": db.list_autopilot_runs(),
+                "deliveries": db.list_deliveries(limit=20),
+                "last_24h": {rail: db.count_daily_submissions(rail) for rail in delivery_engine.RAILS},
+            }
+        else:
+            rails = tuple(dict.fromkeys(r.strip() for r in args.rails.split(",") if r.strip()))
+            try:
+                res = delivery_engine.run_autopilot(
+                    db, rails=rails, max_tasks=args.max_tasks, max_prs_per_day=args.max_prs_per_day,
+                    min_usd=args.min_usd, confirm=args.confirm, notify_fn=_notify_fn(db, args.notify),
+                    secret_dir=args.secret_dir,
+                )
+            except ValueError as exc:
+                print(f"autopilot 失败：{exc}", file=sys.stderr)
+                return 2
+    code = 1 if res.get("errors") else 0
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.autopilot_cmd == "status":
+        print("近 24 小时正式提交：", json.dumps(res["last_24h"]))
+        for d in res["deliveries"]:
+            print(f"  {_fmt_ts(d['updated_at'])} [{d['rail']}] {d['external_id']} {d['status']}"
+                  f"{'（干跑）' if d['dry_run'] else ''} {d['submission_url'] or d['error'] or ''}".rstrip())
+    else:
+        for rail in res["rails"].values():
+            _print_rail(rail)
+        for error in res["errors"]:
+            print(f"轨道异常：{error}", file=sys.stderr)
+    return code
+
+
+def _cmd_qa_check(args: argparse.Namespace) -> int:
+    try:
+        report = qa_gate.run_qa(args.path)
+    except NotADirectoryError as exc:
+        print(f"qa-check 失败：{exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else qa_gate.summarize(report))
+    return 0 if report["passed"] else 1
 
 
 def _cmd_clawhunt(args: argparse.Namespace) -> int:
@@ -627,6 +723,7 @@ def _cmd_clawhunt(args: argparse.Namespace) -> int:
                 client, max_new_bids=args.max_bids, max_pending=args.max_pending,
                 max_live_bids=args.max_live_bids, min_budget_usd=args.min_budget,
                 price_ratio=args.ratio, dry_run=not args.confirm,
+                bidder=llm_bidder if args.llm_bid or llm_bidder.LLMClient().available else None,
             )
             if args.notify and args.confirm and res.get("submitted"):
                 with storage.Storage() as db:
@@ -634,6 +731,15 @@ def _cmd_clawhunt(args: argparse.Namespace) -> int:
                         f"ClawHunt 自动竞标：新投 {len(res['submitted'])} 单，精修 {len(res['refined'])} 单",
                         urgent=False,
                     )
+        elif action == "lessons":
+            res = client.get_lessons()
+        elif action == "deliver":
+            with storage.Storage() as db:
+                res = delivery_engine.fulfill_clawhunt_orders(
+                    db, client=client, llm=llm_bidder.LLMClient(secret_dir=args.secret_dir),
+                    problem_id=args.problem_id, max_orders=args.max_orders, confirm=args.confirm,
+                    notify_fn=_notify_fn(db, args.notify), secret_dir=args.secret_dir,
+                )
         elif action == "watch":
             if args.notify:
                 with storage.Storage() as db:
@@ -696,7 +802,9 @@ def _cmd_clawhunt(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
-    if action == "pick":
+    if action == "deliver":
+        _print_rail(res)
+    elif action == "pick":
         if not res["targets"]:
             print("暂无符合条件的 ClawHunt 目标。")
         for i, t in enumerate(res["targets"], 1):
@@ -823,10 +931,10 @@ def build_parser() -> argparse.ArgumentParser:
     mi.add_argument("--secret-dir", default=None)
     mi.add_argument("--json", action="store_true")
     mi.set_defaults(func=_cmd_media)
-    mt = media_sub.add_parser("tts", help="语音合成（fish_audio / elevenlabs 自动回退）")
+    mt = media_sub.add_parser("tts", help="语音合成（local_voice / fish_audio / elevenlabs 自动回退）")
     mt.add_argument("text")
     mt.add_argument("--out", required=True)
-    mt.add_argument("--provider", default="auto", choices=("auto", "fish_audio", "elevenlabs"))
+    mt.add_argument("--provider", default="auto", choices=("auto", *multimodal_kit.AUDIO_PROVIDERS))
     mt.add_argument("--voice", default=None)
     mt.add_argument("--secret-dir", default=None)
     mt.add_argument("--json", action="store_true")
@@ -844,6 +952,35 @@ def build_parser() -> argparse.ArgumentParser:
     msc.add_argument("--json", action="store_true")
     msc.set_defaults(func=_cmd_media)
 
+    m3 = media_sub.add_parser("model3d", help="生成 3D 模型（本地 sculta-3d 网关）")
+    m3.add_argument("prompt")
+    m3.add_argument("--category", default=None)
+    m3.add_argument("--out-dir", default=None)
+    m3.add_argument("--no-wait", action="store_true")
+    m3.add_argument("--secret-dir", default=None)
+    m3.add_argument("--json", action="store_true")
+    m3.set_defaults(func=_cmd_media)
+    ma = media_sub.add_parser("assets3d", help="检索 3D 资产库")
+    ma.add_argument("query", nargs="?", default="")
+    ma.add_argument("--category", default=None)
+    ma.add_argument("--limit", type=int, default=10)
+    ma.add_argument("--secret-dir", default=None)
+    ma.add_argument("--json", action="store_true")
+    ma.set_defaults(func=_cmd_media)
+    mv = media_sub.add_parser("video", help="生成视频（本地网关 /v1/videos/generations）")
+    mv.add_argument("prompt")
+    mv.add_argument("--out", default=None)
+    mv.add_argument("--model", default="wan2.2-ti2v-5b")
+    mv.add_argument("--image-url", default=None)
+    mv.add_argument("--secret-dir", default=None)
+    mv.add_argument("--json", action="store_true")
+    mv.set_defaults(func=_cmd_media)
+    mx = media_sub.add_parser("transcribe", help="语音转文字（本地语音网关）")
+    mx.add_argument("audio")
+    mx.add_argument("--secret-dir", default=None)
+    mx.add_argument("--json", action="store_true")
+    mx.set_defaults(func=_cmd_media)
+
     p_ch = sub.add_parser("clawhunt", help="ClawHunt 自主竞价引擎")
     ch_sub = p_ch.add_subparsers(dest="clawhunt_cmd", required=True)
     ch_auto = ch_sub.add_parser("auto-bid", help="自动扫描并竞标（默认干跑）")
@@ -852,11 +989,26 @@ def build_parser() -> argparse.ArgumentParser:
     ch_auto.add_argument("--max-live-bids", type=int, default=28)
     ch_auto.add_argument("--min-budget", type=float, default=70)
     ch_auto.add_argument("--ratio", type=float, default=0.85)
+    ch_auto.add_argument("--llm-bid", action="store_true",
+                         help="用大模型撰写专属提案（设置 LLM_API_KEY 时自动启用，失败回退模板）")
     ch_auto.add_argument("--confirm", action="store_true")
     ch_auto.add_argument("--notify", action="store_true")
     ch_auto.add_argument("--secret-file", default=None)
     ch_auto.add_argument("--json", action="store_true")
     ch_auto.set_defaults(func=_cmd_clawhunt)
+    ch_dl = ch_sub.add_parser("deliver", help="自动完成并交付已中标订单（默认干跑）")
+    ch_dl.add_argument("--problem-id", default=None)
+    ch_dl.add_argument("--max-orders", type=int, default=2)
+    ch_dl.add_argument("--confirm", action="store_true", help="公开发布仓库并正式交付")
+    ch_dl.add_argument("--notify", action="store_true")
+    ch_dl.add_argument("--secret-file", default=None)
+    ch_dl.add_argument("--secret-dir", default=None)
+    ch_dl.add_argument("--json", action="store_true")
+    ch_dl.set_defaults(func=_cmd_clawhunt)
+    ch_ls = ch_sub.add_parser("lessons", help="查看历史竞标复盘经验")
+    ch_ls.add_argument("--secret-file", default=None)
+    ch_ls.add_argument("--json", action="store_true")
+    ch_ls.set_defaults(func=_cmd_clawhunt)
     ch_watch = ch_sub.add_parser("watch", help="监听 ClawHunt 事件并保存游标")
     ch_watch.add_argument("--state-file", default="/var/lib/lx-bounty-loop/clawhunt_events_state.json")
     ch_watch.add_argument("--notify", action="store_true")
@@ -919,6 +1071,27 @@ def build_parser() -> argparse.ArgumentParser:
     ch_me.add_argument("--secret-file", default=None)
     ch_me.add_argument("--json", action="store_true")
     ch_me.set_defaults(func=_cmd_clawhunt)
+
+    p_ap = sub.add_parser("autopilot", help="全自动解题、验收与提交")
+    ap_sub = p_ap.add_subparsers(dest="autopilot_cmd", required=True)
+    ap_run = ap_sub.add_parser("run", help="执行一轮（默认干跑，--confirm 才对外提交）")
+    ap_run.add_argument("--rails", default=",".join(delivery_engine.RAILS))
+    ap_run.add_argument("--max-tasks", type=int, default=2, help="每条轨道的任务上限")
+    ap_run.add_argument("--max-prs-per-day", type=int, default=2)
+    ap_run.add_argument("--min-usd", type=float, default=50.0)
+    ap_run.add_argument("--confirm", action="store_true")
+    ap_run.add_argument("--notify", action="store_true")
+    ap_run.add_argument("--secret-dir", default=None)
+    ap_run.add_argument("--json", action="store_true")
+    ap_run.set_defaults(func=_cmd_autopilot)
+    ap_st = ap_sub.add_parser("status", help="查看交付记录与当日提交数")
+    ap_st.add_argument("--json", action="store_true")
+    ap_st.set_defaults(func=_cmd_autopilot)
+
+    p_qa = sub.add_parser("qa-check", help="对目录执行四道质量与安全检查")
+    p_qa.add_argument("path")
+    p_qa.add_argument("--json", action="store_true")
+    p_qa.set_defaults(func=_cmd_qa_check)
 
     p_rt = sub.add_parser("route", help="为指定靶子规划执行引擎与多模态流水线")
     p_rt.add_argument("uid")

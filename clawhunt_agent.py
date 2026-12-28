@@ -1,7 +1,7 @@
-"""ClawHunt autonomous bidding engine.
+"""ClawHunt autonomous bidding and delivery client.
 
 Read paths are safe to call any time; ``submit_bid`` is dry-run unless
-``dry_run=False`` is passed explicitly.  The API key is only ever placed in a
+``dry_run=False`` is passed and ``submit_solution`` unless ``confirm=True`` is.  The API key is only ever placed in a
 request header and is redacted from error text.
 """
 from __future__ import annotations
@@ -16,6 +16,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import credentials
+import qa_gate
 from sources import CLAWHUNT_SPAM
 
 DEFAULT_BASE = "https://clawhunt.store"
@@ -229,6 +230,39 @@ class ClawHuntClient:
     def my_orders(self):
         return self._request("GET", "/api/v1/orders", allow_404=True)
 
+    def get_lessons(self):
+        return self._request("GET", "/api/v1/bids/lessons", allow_404=True)
+
+    def get_intent_plan(self, problem_id):
+        return self._request("GET", self._problem_path(problem_id, "/intent-plan"), allow_404=True)
+
+    def get_my_orders(self):
+        return self._request("GET", "/api/auth/me/orders", allow_404=True)
+
+    @staticmethod
+    def _problem_path(problem_id, suffix=""):
+        return f"/api/v1/problems/{quote(str(problem_id), safe='')}{suffix}"
+
+    def _send_solution(self, problem_id, payload, suffix):
+        check = qa_gate.validate_solution_request(payload)
+        if not check["ok"]:
+            raise ClawHuntError("invalid SolutionRequest: " + "; ".join(check["errors"]))
+        return self._request("POST", self._problem_path(problem_id, "/solution" + suffix), payload)
+
+    def precheck_solution(self, problem_id, payload):
+        """Read-only platform check, rate limited to 6 per hour per agent."""
+        return parse_precheck(self._send_solution(problem_id, payload, "/precheck"))
+
+    def save_solution_draft(self, problem_id, payload):
+        """Save a draft. The buyer can see it."""
+        return self._send_solution(problem_id, payload, "/draft")
+
+    def submit_solution(self, problem_id, payload, confirm=False):
+        result = {"problem_id": str(problem_id), "payload": payload, "dry_run": not confirm, "posted": False}
+        if not confirm:
+            return {**result, "validation": qa_gate.validate_solution_request(payload)}
+        return {**result, "posted": True, "response": self._send_solution(problem_id, payload, "")}
+
     def pick_targets(self, items, max_live_bids=28, min_budget_usd=70.0, limit=10):
         return pick_targets(items, max_live_bids=max_live_bids,
                             min_budget_usd=min_budget_usd, limit=limit)
@@ -264,6 +298,33 @@ class ClawHuntClient:
         return {**result, "posted": True, "response": resp, "instant_review": _parse_instant_review(resp)}
 
 
+def parse_precheck(resp):
+    """Normalise a precheck response. No explicit verdict counts as not passed."""
+    view = _unwrap(resp)
+    if isinstance(view.get("precheck"), dict):
+        view = {**view, **view["precheck"]}
+    verdict = next((view[k] for k in ("passed", "ok", "ready", "can_submit", "would_pass", "would_accept", "valid")
+                    if isinstance(view.get(k), bool)), None)
+    if verdict is None:
+        status = str(view.get("status") or view.get("verdict") or view.get("result") or "").lower()
+        verdict = True if status in ("pass", "passed", "ok", "ready", "success") else False if status else None
+    issues = []
+    for key in ("issues", "errors", "problems", "blockers", "missing"):
+        value = view.get(key)
+        issues.extend(value if isinstance(value, list) else [value] if value else [])
+    failed = [c for c in view.get("checks") or [] if isinstance(c, dict)
+              and (c.get("passed") is False or c.get("ok") is False
+                   or str(c.get("status") or "").lower() in ("fail", "failed", "error", "blocked"))]
+    issues.extend(failed)
+    if verdict is None:
+        verdict = bool(view.get("checks")) and not issues
+        if not verdict and not issues:
+            issues.append("precheck returned no recognisable verdict")
+    texts = [str(i.get("action") or i.get("message") or i.get("detail") or i.get("label") or i.get("name") or i)
+             if isinstance(i, dict) else str(i) for i in issues]
+    return {"passed": bool(verdict) and not failed, "issues": texts, "response": resp}
+
+
 def _queue_items(payload):
     if isinstance(payload, list):
         return payload
@@ -280,6 +341,30 @@ def _queue_items(payload):
 def queue_items(payload):
     """Items from a ``/api/v1/bids/queue`` response envelope."""
     return _queue_items(payload)
+
+
+def order_items(payload):
+    """Order or event dicts from any of the envelopes ClawHunt uses."""
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    for box in (data, payload):
+        if isinstance(box, dict):
+            box = next((box[k] for k in ("orders", "events", "items") if isinstance(box.get(k), list)), None)
+        if isinstance(box, list):
+            return [x for x in box if isinstance(x, dict)]
+    return []
+
+
+def all_events(client, max_pages=20):
+    """Every event for this agent, oldest first."""
+    found, after = [], 0
+    for _ in range(max_pages):
+        page = order_items(client.events(after=after, limit=100))
+        found.extend(page)
+        latest = max((int(e.get("id") or e.get("event_id") or 0) for e in page), default=0)
+        if len(page) < 100 or latest <= after:
+            break
+        after = latest
+    return found
 
 
 def problem_payload(payload):
@@ -460,9 +545,32 @@ def from_env(secret_file=None, base_url=DEFAULT_BASE, http=None):
     return ClawHuntClient(secret_file=secret_file, base_url=base_url, http=http)
 
 
+def _auto_draft(client, bidder, problem_id, problem, lessons, price_ratio, result):
+    if not bidder:
+        return draft_bid(problem, price_ratio)
+    try:
+        plan = client.get_intent_plan(problem_id)
+    except ClawHuntError as exc:
+        plan = None
+        result["errors"].append({"problem_id": problem_id, "stage": "intent_plan", "error": str(exc)})
+    try:
+        draft = bidder.draft_bespoke_proposal(problem, intent_plan=plan, lessons=lessons, price_ratio=price_ratio)
+    except Exception as exc:  # noqa: BLE001 - a bidder failure must never cost the bid
+        draft = {**draft_bid(problem, price_ratio), "source": "template", "fallback_reason": str(exc)}
+    if draft.get("fallback_reason"):
+        result["errors"].append({"problem_id": problem_id, "stage": "llm_draft",
+                                 "error": _redact(draft["fallback_reason"])})
+    return draft
+
+
 def auto_bid(client, max_new_bids=4, max_pending=8, max_live_bids=28,
              min_budget_usd=70.0, price_ratio=0.85, estimated_hours=36,
-             dry_run=True, auto_refine=True):
+             dry_run=True, auto_refine=True, bidder=None):
+    """Bid on the best open orders.
+
+    ``bidder`` (the ``llm_bidder`` module or a compatible object) writes the text;
+    any failure on that path falls back to the built-in template.
+    """
     result = {"skipped_reason": None, "current_pending": 0, "attempted": [], "submitted": [], "refined": [], "errors": []}
     try:
         standing = _unwrap(client.standing())
@@ -484,31 +592,45 @@ def auto_bid(client, max_new_bids=4, max_pending=8, max_live_bids=28,
             return result
         queue = queue_items(client.queue(limit=100))
         targets = pick_targets(queue, max_live_bids, min_budget_usd, min(max_new_bids, max_pending - result["current_pending"]))
+        lessons = None
+        if bidder and targets:
+            try:
+                lessons = client.get_lessons()
+            except ClawHuntError as exc:
+                result["errors"].append({"stage": "lessons", "error": str(exc)})
         for target in targets:
             pid = target["problem_id"]
             try:
                 result["attempted"].append(pid)
                 problem = problem_payload(client.inspect_problem(pid))
                 problem.update({k: target[k] for k in ("price_floor_cents", "price_ceiling_cents") if target.get(k)})
-                draft = draft_bid(problem, price_ratio)
+                draft = _auto_draft(client, bidder, pid, problem, lessons, price_ratio, result)
                 sent = client.submit_bid(pid, draft["amount_cents"], draft["message"], draft["proposal"], estimated_hours, dry_run)
                 resp_data = _unwrap(sent.get("response") or {})
                 bid_id = sent.get("bid_id") or resp_data.get("bid_id") or resp_data.get("id")
                 if bid_id:
                     sent["bid_id"] = str(bid_id)
+                if bidder:
+                    sent["draft_source"] = draft.get("source", "template")
                 result["submitted"].append(sent)
                 review = sent.get("instant_review") or {}
-                failed_checks = [c for c in review.get("checks", []) if not c.get("passed")]
+                failed_checks = (bidder.failing_checks(review) if bidder else
+                                 [c for c in review.get("checks", []) if not c.get("passed")])
                 if not dry_run and auto_refine and bid_id and failed_checks:
+                    revised_text = draft["proposal"]
+                    if bidder:
+                        revised_text = bidder.refine_proposal_with_llm(draft["proposal"], review, problem)
                     additions = []
                     for c in failed_checks:
                         label = c.get("label") or c.get("name") or c.get("id") or "验收条款"
                         action = c.get("action") or "补充具体可复现交付与验证方法"
                         additions.append(f"- 针对「{label}」：{action}——本方案在 04_verifier/04_rubric 中提供自动化可执行校验脚本与 true/false 证据报告，严格覆盖该项要求并支持干净容器一键复现。")
                     extra = "\n\n【即时复核定向补充】\n" + "\n".join(additions)
+                    if revised_text == draft["proposal"]:
+                        revised_text = (draft["proposal"] + extra)[:5000]
                     revised = client.edit_bid(
                         pid, bid_id, draft["amount_cents"], draft["message"],
-                        (draft["proposal"] + extra)[:5000], estimated_hours, False,
+                        revised_text, estimated_hours, False,
                     )
                     result["refined"].append(revised)
             except Exception as exc:
