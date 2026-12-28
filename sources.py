@@ -400,8 +400,22 @@ def fetch_clawhunt_bounties():
         return out
     return _safe(run)
 
-# ---- GitHub "bounty" label --------------------------------------------------
-GITHUB_SEARCH_URL="https://api.github.com/search/issues?q=label:bounty+state:open+is:issue&sort=updated&per_page=25"
+# ---- GitHub "bounty" / Algora labels (Opire removed: Stripe-only, blocks CN payouts)
+GITHUB_SEARCH_URL=(
+    "https://api.github.com/search/issues"
+    "?q=label:bounty,%22%F0%9F%92%8E+Bounty%22+state:open+is:issue+is:unlocked+no:assignee+-repo:Bx1-dev/bounty-board"
+    "&sort=updated&per_page=30"
+)
+GITHUB_BOARD_REPO_RX=re.compile(
+    r"(?:^|/)(?:bounty[-_]?board|bounty[-_]?plaza|floky[-_]?board|bounty[-_]?bot|bounties|open[-_]?bounties|task[-_]?board)(?:$|[-_])", re.I)
+GITHUB_ACTIVATION_RX=re.compile(
+    r"wait(?:ing)?\s+for\s+[^.\n]{0,40}(?:activation|assignment|approval)"
+    r"|explicit\s+maintainer\s+(?:activation|approval|assignment)"
+    r"|(?:must|need\s+to|please)\s+be\s+(?:assigned|activated|approved)\s+(?:first|before)"
+    r"|do\s+not\s+(?:open|submit|start)\s+(?:a\s+)?(?:pr|pull\s+request|work)\s+(?:until|before)\s+(?:being\s+)?(?:assigned|activated|approved)"
+    r"|(?:comment|post|reply)\s+[^.\n]{0,40}(?:/attempt|/claim|to\s+claim|a\s+plan\s+and\s+wait)"
+    r"|before\s+(?:starting|beginning)\s+(?:any\s+)?paid\s+work",
+    re.I)
 
 def _reward_from_text(text):
     """First dollar/USDC figure in free text; 0.0 when the post names no amount."""
@@ -424,7 +438,7 @@ def _github_repo_full_name(issue):
     return f"{m.group(1)}/{m.group(2)}" if m else "github"
 
 def fetch_github_bounties():
-    """Open issues carrying the ``bounty`` label that name a concrete reward."""
+    """Open, unlocked, unassigned source-repo issues carrying bounty/Algora/Opire labels."""
     def run():
         token=(os.environ.get("GITHUB_TOKEN") or "").strip()
         headers={"Authorization":f"Bearer {token}"} if token else None
@@ -432,16 +446,20 @@ def fetch_github_bounties():
         out=[]
         for issue in (payload.get("items") if isinstance(payload,dict) else None) or []:
             if not isinstance(issue,dict) or issue.get("pull_request"): continue
+            if issue.get("locked") or issue.get("assignee") or issue.get("assignees"): continue
+            repo=_github_repo_full_name(issue)
+            if GITHUB_BOARD_REPO_RX.search(repo): continue
             title=str(issue.get("title") or "").strip()
             if not title: continue
             body=_clean(issue.get("body") or "")
-            text=title+" "+body
+            if GITHUB_ACTIVATION_RX.search(body): continue
+            labels=[str(l.get("name")) for l in issue.get("labels") or [] if isinstance(l,dict)]
+            text=title+" "+body+" "+" ".join(labels)
             reward=_reward_from_text(text)
             if reward<=0: continue
             token_name="USDC" if re.search(r"\bUSDC\b|\bUSDT\b",text,re.I) else "USD"
             rail="crypto" if token_name=="USDC" else "fiat_check_rules"
-            repo=_github_repo_full_name(issue); num=issue.get("number")
-            labels=[str(l.get("name")) for l in issue.get("labels") or [] if isinstance(l,dict)]
+            num=issue.get("number")
             raw={"repo":repo,"number":num,"state":issue.get("state") or "open","labels":labels,
                  "comments":int(issue.get("comments") or 0),"region":"Global",
                  "updated_at":issue.get("updated_at"),"desc_snippet":body[:SNIPPET_MAX],

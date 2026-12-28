@@ -18,7 +18,7 @@ VALID_STATUSES = (
     "won", "lost", "skipped", "expired",
 )
 OPEN_STATUSES = ("discovered", "shortlisted")
-DELIVERY_STATUSES = ("drafted", "qa_failed", "precheck_failed", "submitting", "submitted", "failed")
+DELIVERY_STATUSES = ("drafted", "pending_review", "qa_failed", "precheck_failed", "submitting", "submitted", "failed")
 # "submitting" is written before the external call, so a crash can never cause a resend.
 LIVE_DELIVERY_STATUSES = ("submitting", "submitted")
 DELIVERY_FIELDS = ("opp_uid", "repo_url", "commit_sha", "submission_url", "qa_passed", "precheck_ok", "error")
@@ -498,6 +498,27 @@ class Storage:
         return bool(self._rows(
             "SELECT 1 FROM deliveries WHERE rail = ? AND external_id = ? AND dry_run = 0 "
             "AND status IN (?, ?) LIMIT 1", (str(rail), str(external_id), *LIVE_DELIVERY_STATUSES)))
+
+    def has_pending_review(self, rail, external_id):
+        """True when a confirmed delivery is waiting for main-brain final review."""
+        if self.has_delivery(rail, external_id):
+            return False
+        return bool(self._rows(
+            "SELECT 1 FROM deliveries WHERE rail = ? AND external_id = ? AND dry_run = 0 "
+            "AND status = 'pending_review' LIMIT 1", (str(rail), str(external_id))))
+
+    def list_pending_reviews(self, rail=None, limit=20):
+        """Latest pending_review deliveries that have not yet been submitted."""
+        where, params = ("AND d.rail = ? ", (str(rail),)) if rail else ("", ())
+        sql = (
+            "SELECT d.* FROM deliveries d "
+            "WHERE d.dry_run = 0 AND d.status = 'pending_review' " + where +
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM deliveries d2 WHERE d2.rail = d.rail AND d2.external_id = d.external_id "
+            "  AND d2.dry_run = 0 AND d2.status IN (?, ?)"
+            ") ORDER BY d.updated_at DESC, d.id DESC LIMIT ?"
+        )
+        return self._rows(sql, (*params, *LIVE_DELIVERY_STATUSES, int(limit)))
 
     def count_daily_submissions(self, rail, now_ts=None):
         """Real submissions on ``rail`` during the last 24 hours."""

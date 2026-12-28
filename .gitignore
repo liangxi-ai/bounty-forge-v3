@@ -1,6 +1,42 @@
+# ── empire 标准 .gitignore（2026-12-16，empire-git 生成；项目自己的规则往下加）──
 __pycache__/
-*.pyc
+*.py[co]
+venv/
+.venv/
+env/
+node_modules/
+.cache/
+cache/
+tmp/
+logs/
+*.log
+*.bak*
+*.orig
+*.rej
+*~
+*.sw[op]
+*.pid
+*.sock
+*.lock
+# 数据库 / 压缩包 / 大二进制
 *.db
-*.db-*
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.tar
+*.tgz
+*.gz
+*.zip
+*.7z
+*.npy
+# 钥匙与凭据（钥匙一律放 /etc/<项目>/，不放代码目录）
+.env
+.env.*
 *.env
-.pytest_cache/
+*.key
+*.pem
+*.p12
+secret/
+secrets/

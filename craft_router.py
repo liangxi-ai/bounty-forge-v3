@@ -91,8 +91,8 @@ def load_craft_skills(opportunity, skills_dir=None):
     ``skills_dir`` (or ``LX_BOUNTY_SKILLS_DIR``) is a comma-separated directory list.
     """
     opportunity = opportunity if isinstance(opportunity, dict) else {}
-    names = [GAME_SKILL] if wants_game(opportunity) else []
-    if wants_web(opportunity):
+    names = [GAME_SKILL, WEB_SKILL] if wants_game(opportunity) else []
+    if wants_web(opportunity) and WEB_SKILL not in names:
         names.append(WEB_SKILL)
     roots = [d.strip() for d in str(skills_dir or os.environ.get("LX_BOUNTY_SKILLS_DIR") or "").split(",")
              if d.strip()]

@@ -7,7 +7,10 @@ key: :func:`doctor` only exposes readiness booleans and non-secret metadata.
 from __future__ import annotations
 
 import base64
+import collections
+import io
 import json
+import math
 import os
 import re
 import shutil
@@ -21,7 +24,8 @@ from urllib.request import Request, urlopen
 
 import credentials
 
-TIMEOUT = 45
+TIMEOUT = 150
+VIDEO_TIMEOUT = 240
 DEFAULT_SUBPROCESS_TIMEOUT = 1800
 DEFAULT_ELEVENLABS_VOICE = "21m00Tcm4TlvDq8ikWAM"
 UA = "lx-bounty-loop/3.0 (multimodal toolkit)"
@@ -30,6 +34,7 @@ DEFAULT_GW_BASE = "http://127.0.0.1:8787"
 POLL_INTERVAL = 3.0
 MAX_POLL_ERRORS = 3
 GATEWAY_IMAGE_MODELS = ("z-image-turbo", "flux-1-schnell")
+AGNES_IMAGE_MODEL = "agnes-image-2.5-flash"
 GATEWAY_TTS_MODELS = ("seed-tts-2.0", "tts-1")
 AUDIO_PROVIDERS = ("local_voice", "fish_audio", "elevenlabs")
 JOB_DONE = frozenset({"completed", "complete", "succeeded", "success", "done", "ready", "finished"})
@@ -38,6 +43,7 @@ JOB_FAILED = frozenset({"failed", "error", "cancelled", "canceled", "expired", "
 # name -> (kind, env key, env base url, default base url, secret file name)
 PROVIDERS = {
     "mengmaai": ("image", "MENGMA_API_KEY", "MENGMA_BASE_URL", "https://mengmaai.pro", "mengmaai.json"),
+    "agnes_ai": ("image", "AGNES_API_KEY", "AGNES_BASE_URL", "https://apihub.agnes-ai.com", "agnes_ai.json"),
     "fish_audio": ("audio", "FISH_AUDIO_API_KEY", "FISH_AUDIO_BASE_URL", "https://api.fish.audio", "fish_audio.json"),
     "elevenlabs": ("audio", "ELEVENLABS_API_KEY", "ELEVENLABS_BASE_URL", "https://api.elevenlabs.io", "elevenlabs.json"),
     "tavily": ("search", "TAVILY_API_KEY", "TAVILY_BASE_URL", "https://api.tavily.com", "tavily.json"),
@@ -49,13 +55,17 @@ PROVIDERS = {
     "clawhunt": ("clawhunt", "CLAWHUNT_API_KEY", "CLAWHUNT_BASE_URL", "https://clawhunt.store", "clawhunt.json"),
     "sculta-3d": ("model3d", "LX_BOUNTY_3D_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "sculta_3d.json"),
     "gateway_image": ("image", "LX_BOUNTY_MEDIA_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
-    "gateway_video": ("video_gen", "LX_BOUNTY_MEDIA_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
+    "gateway_video": ("video_gen", "LX_BOUNTY_VIDEO_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_media.json"),
     "local_voice": ("audio", "LX_BOUNTY_VOICE_KEY", "LX_BOUNTY_GW_BASE", DEFAULT_GW_BASE, "gateway_voice.json"),
 }
 PROVIDER_ALT_ENVS = {
     "sculta-3d": ("GATEWAY_3D_SECRET",),
     "gateway_image": ("LLM_API_KEY",),
     "gateway_video": ("LLM_API_KEY",),
+}
+# Environment variables that outrank the provider's secret file when its own key is unset.
+PROVIDER_PREFERRED_ENVS = {
+    "gateway_video": ("LX_BOUNTY_VIDEO_KEY", "LX_BOUNTY_MEDIA_KEY"),
 }
 PROVIDER_ALT_FILES = {
     "tavily": ("tavily_liangxi.json",),
@@ -78,6 +88,10 @@ AUDIO_MAGIC = (
 
 class MediaError(RuntimeError):
     """Raised for missing configuration, bad payloads or absent binaries."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 # ---- secret resolution -------------------------------------------------------
@@ -102,6 +116,7 @@ def resolve(name, secret_dir=None):
     if name not in PROVIDERS:
         raise MediaError(f"unknown provider: {name}")
     kind, env_key, env_base, default_base, filename = PROVIDERS[name]
+    env_key = next((e for e in PROVIDER_PREFERRED_ENVS.get(name, ()) if (os.environ.get(e) or "").strip()), env_key)
     path = _secret_path(secret_dir, filename)
     api_key = credentials.load_api_key(env_key, explicit_file=path)
     file_data = _secret_file_data(secret_dir, filename)
@@ -135,7 +150,7 @@ def resolve(name, secret_dir=None):
     ).rstrip("/")
     if name == "tavily" and raw_base.endswith("/search"):
         raw_base = raw_base[:-len("/search")]
-    if env_base == "LX_BOUNTY_GW_BASE" and raw_base.endswith("/v1"):
+    if (env_base == "LX_BOUNTY_GW_BASE" or name == "agnes_ai") and raw_base.endswith("/v1"):
         raw_base = raw_base[:-len("/v1")]
     return {
         "name": name,
@@ -168,11 +183,12 @@ def _request(method, url, payload=None, headers=None, timeout=TIMEOUT, body=None
             snippet = ""
         detail = re.sub(r"\s+", " ", snippet).strip()
         host = urlsplit(url).netloc
-        raise MediaError(f"{method} {host} -> HTTP {exc.code} {detail}".strip()) from exc
-    except URLError as exc:
-        raise MediaError(f"{method} {urlsplit(url).netloc} unreachable: {exc.reason}") from exc
+        raise MediaError(f"{method} {host} -> HTTP {exc.code} {detail}".strip(), exc.code) from exc
+    except (URLError, TimeoutError, ConnectionError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise MediaError(f"{method} {urlsplit(url).netloc} unreachable: {reason}") from exc
     if status >= 400:
-        raise MediaError(f"{method} {urlsplit(url).netloc} -> HTTP {status}")
+        raise MediaError(f"{method} {urlsplit(url).netloc} -> HTTP {status}", status)
     return raw, ctype
 
 
@@ -363,9 +379,9 @@ def _await_job(conf, jobs_path, view, poll_timeout):
                                        headers=_bearer(conf)))
             view["job_id"] = view["job_id"] or job_id
             errors = 0
-        except MediaError:
+        except MediaError as exc:
             errors += 1
-            if errors >= MAX_POLL_ERRORS:
+            if exc.status == 403 or errors >= MAX_POLL_ERRORS:
                 raise
 
 
@@ -461,7 +477,7 @@ def search_3d_assets(query="", category="", limit=10, secret_dir=None):
 
 
 # ---- video generation --------------------------------------------------------
-def generate_video(prompt, out_path=None, model="wan2.2-ti2v-5b", image_url=None, poll_timeout=240,
+def generate_video(prompt, out_path=None, model="wan2.2-ti2v-5b", image_url=None, poll_timeout=VIDEO_TIMEOUT,
                    secret_dir=None):
     """Text/image-to-video through the local gateway; saved only when ``out_path`` is set."""
     text = str(prompt or "").strip()
@@ -469,12 +485,21 @@ def generate_video(prompt, out_path=None, model="wan2.2-ti2v-5b", image_url=None
         raise MediaError("prompt must not be empty")
     conf = resolve("gateway_video", secret_dir)
     if not conf["api_key"]:
-        raise MediaError("video provider not configured: set LX_BOUNTY_MEDIA_KEY or LLM_API_KEY")
+        raise MediaError("video provider not configured: set LX_BOUNTY_VIDEO_KEY, LX_BOUNTY_MEDIA_KEY or LLM_API_KEY")
     payload = {"model": model, "prompt": text}
     if image_url:
         payload["image_url"] = str(image_url)
-    view = _job_view(_post_json(conf["base_url"] + "/v1/videos/generations", payload, headers=_bearer(conf)))
-    view = _await_job(conf, "/v1/videos/jobs", view, poll_timeout)
+    try:
+        view = _job_view(_post_json(conf["base_url"] + "/v1/videos/generations", payload, headers=_bearer(conf),
+                                    timeout=VIDEO_TIMEOUT))
+        view = _await_job(conf, "/v1/videos/jobs", view, poll_timeout)
+    except MediaError as exc:
+        if exc.status != 403:
+            raise
+        raise MediaError(
+            f"video permission denied (HTTP 403): the key from {conf['key_source']} may not use model {model}. "
+            f"Grant it video access on the gateway or set LX_BOUNTY_VIDEO_KEY to a key that has it. Detail: {exc}",
+            403) from exc
     links = [url for key in ("video_url", "url", "download_url", "video", "data", "output", "files", "download_urls")
              for _, url in _file_links(view.get(key))]
     if not links:
@@ -522,14 +547,167 @@ def _image_from(conf, model, prompt, size):
     return blob, media_type, str(first.get("revised_prompt") or "")
 
 
-def generate_image(prompt, out_path, model="gpt-image-2.6-flare", size="1024x1024", secret_dir=None):
-    """Generate one image: mengmaai first, then the local gateway's own models."""
+def _cutout_border_bg(im, tol=48, feather=42):
+    """Border-connected flood-fill alpha cutout with anti-aliased fringe decontamination."""
+    from PIL import Image
+
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    if w < 8 or h < 8:
+        return rgba
+    pix = rgba.load()
+    samples = []
+    for cx, cy in ((2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)):
+        for dx in range(-2, 3):
+            for dy in range(-2, 3):
+                px = max(0, min(w - 1, cx + dx))
+                py = max(0, min(h - 1, cy + dy))
+                r, g, b, _ = pix[px, py]
+                samples.append((r, g, b))
+    br = sum(s[0] for s in samples) // len(samples)
+    bg = sum(s[1] for s in samples) // len(samples)
+    bb = sum(s[2] for s in samples) // len(samples)
+
+    tol2 = tol * tol
+    visited = bytearray(w * h)
+    bg_mask = bytearray(w * h)
+    q = collections.deque()
+
+    def try_push(x, y):
+        idx = y * w + x
+        if visited[idx]:
+            return
+        r, g, b, _ = pix[x, y]
+        d2 = (r - br) * (r - br) + (g - bg) * (g - bg) + (b - bb) * (b - bb)
+        if d2 <= tol2:
+            visited[idx] = 1
+            bg_mask[idx] = 1
+            q.append((x, y))
+
+    for x in range(w):
+        try_push(x, 0)
+        try_push(x, h - 1)
+    for y in range(h):
+        try_push(0, y)
+        try_push(w - 1, y)
+
+    while q:
+        x, y = q.popleft()
+        if x > 0:
+            try_push(x - 1, y)
+        if x + 1 < w:
+            try_push(x + 1, y)
+        if y > 0:
+            try_push(x, y - 1)
+        if y + 1 < w:
+            try_push(x, y + 1)
+
+    for y in range(h):
+        row_off = y * w
+        for x in range(w):
+            if bg_mask[row_off + x]:
+                pix[x, y] = (0, 0, 0, 0)
+
+    max_d = tol + feather
+    edge_band = []
+    for y in range(1, h - 1):
+        row_off = y * w
+        for x in range(1, w - 1):
+            if bg_mask[row_off + x]:
+                continue
+            if (bg_mask[row_off + x - 1] or bg_mask[row_off + x + 1]
+                    or bg_mask[row_off - w + x] or bg_mask[row_off + w + x]):
+                edge_band.append((x, y))
+
+    for x, y in edge_band:
+        r, g, b, a = pix[x, y]
+        dist = math.sqrt((r - br) * (r - br) + (g - bg) * (g - bg) + (b - bb) * (b - bb))
+        if dist < max_d:
+            frac = max(0.0, min(1.0, (dist - tol * 0.78) / max(1.0, max_d - tol * 0.78)))
+            na = int(round(a * frac))
+            if na <= 8:
+                pix[x, y] = (0, 0, 0, 0)
+            else:
+                inv = max(0.28, frac)
+                nr = max(0, min(255, int(round((r - br * (1.0 - frac)) / inv))))
+                ng = max(0, min(255, int(round((g - bg * (1.0 - frac)) / inv))))
+                nb = max(0, min(255, int(round((b - bb * (1.0 - frac)) / inv))))
+                pix[x, y] = (nr, ng, nb, na)
+
+    bbox = rgba.getbbox()
+    if bbox:
+        x0, y0, x1, y1 = bbox
+        if (x1 - x0) >= 24 and (y1 - y0) >= 24:
+            pad = 6
+            crop = rgba.crop((x0, y0, x1, y1))
+            canvas = Image.new("RGBA", (crop.width + pad * 2, crop.height + pad * 2), (0, 0, 0, 0))
+            canvas.paste(crop, (pad, pad))
+            rgba = canvas
+    return rgba
+
+
+def _parse_resize(spec):
+    m = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", str(spec or ""))
+    if not m:
+        raise MediaError(f"invalid resize spec {spec!r}: expected WxH like 512x512")
+    w = max(16, min(4096, int(m.group(1))))
+    h = max(16, min(4096, int(m.group(2))))
+    return w, h
+
+
+def postprocess_image(blob, out_path="", cutout=False, resize="", out_format=""):
+    """Optional transparent sprite cutout, resize and WebP/PNG/JPEG transcoding."""
+    ext = os.path.splitext(str(out_path or ""))[1].lower().lstrip(".")
+    fmt = str(out_format or "").lower().strip()
+    if not fmt and ext in ("png", "webp", "jpg", "jpeg"):
+        fmt = "jpg" if ext == "jpeg" else ext
+    if cutout and not fmt:
+        fmt = "png"
+    need_pil = bool(cutout or resize or (fmt in ("webp", "jpg", "png") and (cutout or resize or fmt == "webp")))
+    if not need_pil:
+        return blob, _image_media_type(blob)
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise MediaError("Pillow (PIL) is required for --cutout / --resize / webp conversion") from exc
+
+    im = Image.open(io.BytesIO(blob))
+    if cutout:
+        im = _cutout_border_bg(im)
+    if resize:
+        tw, th = _parse_resize(resize)
+        if cutout:
+            im.thumbnail((tw, th), Image.Resampling.LANCZOS)
+        else:
+            im = im.resize((tw, th), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    if fmt == "webp":
+        save_im = im.convert("RGBA") if (cutout or im.mode in ("RGBA", "LA")) else im.convert("RGB")
+        save_im.save(buf, format="WEBP", quality=86, method=4)
+        return buf.getvalue(), "image/webp"
+    if fmt == "jpg":
+        im.convert("RGB").save(buf, format="JPEG", quality=88, optimize=True)
+        return buf.getvalue(), "image/jpeg"
+    save_im = im.convert("RGBA") if (cutout or im.mode in ("RGBA", "LA")) else im
+    save_im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), "image/png"
+
+
+def generate_image(prompt, out_path, model="gpt-image-2.6-flare", size="1024x1024", secret_dir=None,
+                   cutout=False, resize="", out_format=""):
+    """Generate one image: mengmaai, local gateway (Modal), then agnes_ai ($0 fallback)."""
     text = str(prompt or "").strip()
     if not text:
         raise MediaError("prompt must not be empty")
-    routes = [("gateway_image", m) for m in GATEWAY_IMAGE_MODELS]
+    gen_prompt = text
+    if cutout and not re.search(r"white\s+background|solid\s+background|纯白背景|白底", gen_prompt, re.I):
+        gen_prompt += ", single centered subject isolated on pure flat solid #FFFFFF white background, crisp clean edges, no cast shadow, no text"
+    routes = [("gateway_image", m) for m in GATEWAY_IMAGE_MODELS] + [("agnes_ai", AGNES_IMAGE_MODEL)]
     if model in GATEWAY_IMAGE_MODELS:
         routes.sort(key=lambda r: r[1] != model)
+    elif model == AGNES_IMAGE_MODEL:
+        routes.sort(key=lambda r: r[0] != "agnes_ai")
     else:
         routes.insert(0, ("mengmaai", model))
     errors, attempted = [], False
@@ -539,10 +717,11 @@ def generate_image(prompt, out_path, model="gpt-image-2.6-flare", size="1024x102
             continue
         attempted = True
         try:
-            blob, media_type, revised = _image_from(conf, name, text, size)
+            blob, media_type, revised = _image_from(conf, name, gen_prompt, size)
         except MediaError as exc:
             errors.append(f"{provider}/{name}: {exc}")
             continue
+        blob, media_type = postprocess_image(blob, out_path=out_path, cutout=cutout, resize=resize, out_format=out_format)
         _write_bytes(out_path, blob)
         return {
             "path": out_path,
@@ -550,10 +729,11 @@ def generate_image(prompt, out_path, model="gpt-image-2.6-flare", size="1024x102
             "media_type": media_type,
             "model": name,
             "provider": provider,
+            "cutout": bool(cutout),
             "revised_prompt": revised,
         }
     if not attempted:
-        raise MediaError("image provider not configured: set MENGMA_API_KEY, LX_BOUNTY_MEDIA_KEY or --secret-dir")
+        raise MediaError("image provider not configured: set MENGMA_API_KEY, LX_BOUNTY_MEDIA_KEY, AGNES_API_KEY or --secret-dir")
     raise MediaError("image generation failed: " + "; ".join(errors))
 
 

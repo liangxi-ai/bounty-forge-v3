@@ -59,6 +59,15 @@ SECRET_RULES = (
 )
 AUTH_HEADER_RX = re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?(?:basic|bearer|token)\s+)[^\s\"']+")
 ANSI_RX = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+ACCEPTANCE_SABOTAGE_RX = re.compile(
+    r"部分满足|未满足|尚未实现|未实现|\bNOT\s+MET\b|\bPARTIALLY\s+MET\b|\bTODO\b|\bFIXME\b",
+    re.I,
+)
+RASTER_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+ASSET_REF_EXTENSIONS = frozenset({
+    ".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss",
+    ".vue", ".svelte", ".py", ".json", ".gd", ".lua", ".xml", ".yaml", ".yml",
+})
 
 ASSET_KINDS = frozenset({
     "github_repo", "github_pr", "video_demo", "image", "web_page", "model_3d", "audio",
@@ -300,6 +309,17 @@ def detect_test_commands(root):
                 starts.add(start or ".")
             commands.extend([sys.executable, "-m", "unittest", "discover", "-v", "-s", start, "-p", "*test*.py"]
                             for start in sorted(starts))
+    if not commands:
+        js_tests = sorted(
+            f for f in list_files(root)
+            if re.fullmatch(r".*\.test\.(?:mjs|js|cjs)", os.path.basename(f))
+            and not os.path.islink(os.path.join(root, f))
+        )
+        if js_tests:
+            node = shutil.which("node")
+            if not node:
+                return [], "node is not available for js tests"
+            commands.append([node, "--test", *js_tests])
     return commands, "" if commands else "no runnable tests found"
 
 
@@ -335,6 +355,71 @@ def gate_tests(root, timeout=DEFAULT_TEST_TIMEOUT, secrets=None):
 
 
 # ---- gate 4 ------------------------------------------------------------------
+def check_deliverable_hygiene(root, only=None):
+    """Catch ACCEPTANCE.md self-sabotage phrasing and orphan raster assets."""
+    findings = []
+    files = list_files(root, only)
+    all_files = files if only is None else list_files(root)
+
+    for rel in files:
+        if os.path.basename(rel).lower() != "acceptance.md":
+            continue
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for lineno, line in enumerate(fh, 1):
+                match = ACCEPTANCE_SABOTAGE_RX.search(line)
+                if match:
+                    findings.append({
+                        "path": rel,
+                        "rule": "acceptance_self_sabotage",
+                        "line": lineno,
+                        "detail": f"contains self-sabotage phrase {match.group(0)!r}",
+                    })
+
+    raster_assets = []
+    for rel in files:
+        parts = rel.lower().split("/")
+        name = parts[-1]
+        ext = os.path.splitext(name)[1]
+        if "assets" not in parts[:-1] or ext not in RASTER_IMAGE_EXTENSIONS:
+            continue
+        if name in ("manifest_media.json", "cover.svg") or name.startswith(("cover.", "preview", "screenshot")):
+            continue
+        raster_assets.append(rel)
+
+    if raster_assets:
+        has_media_or_web = any(
+            os.path.splitext(f)[1].lower() in (".html", ".htm", ".css", ".scss", ".jsx", ".tsx", ".vue", ".svelte")
+            or os.path.basename(f).lower() == "manifest_media.json"
+            for f in all_files
+        )
+        ref_files = [
+            f for f in all_files
+            if os.path.splitext(f)[1].lower() in ASSET_REF_EXTENSIONS
+            and os.path.basename(f).lower() != "manifest_media.json"
+            and os.path.isfile(os.path.join(root, f))
+            and not os.path.islink(os.path.join(root, f))
+        ] if has_media_or_web else []
+        if ref_files:
+            haystack_parts = []
+            for ref in ref_files:
+                if os.path.getsize(os.path.join(root, ref)) <= MAX_SCAN_BYTES:
+                    with open(os.path.join(root, ref), encoding="utf-8", errors="replace") as fh:
+                        haystack_parts.append(fh.read())
+            haystack = "\n".join(haystack_parts)
+            for rel in raster_assets:
+                base = os.path.basename(rel)
+                if base not in haystack and rel not in haystack:
+                    findings.append({
+                        "path": rel,
+                        "rule": "orphan_asset",
+                        "detail": "raster image under assets/ is not referenced by any code or config file",
+                    })
+    return findings
+
+
 def gate_completeness(root, only=None):
     findings = []
     readmes = [n for n in sorted(os.listdir(root)) if n.lower().startswith("readme")
@@ -351,6 +436,7 @@ def gate_completeness(root, only=None):
     if not sources:
         findings.append({"path": "", "rule": "no_source_files"})
     findings.extend({"path": f, "rule": "forbidden_artifact"} for f in files if is_forbidden_artifact(f))
+    findings.extend(check_deliverable_hygiene(root, only=only))
     return _gate(4, findings, source_files=len(sources))
 
 

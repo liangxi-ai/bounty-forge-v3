@@ -24,6 +24,7 @@ DEFAULT_PORTFOLIO = "https://github.com/liangxi-ai"
 UA = "lx-bounty-loop/3.0 (clawhunt agent)"
 TIMEOUT = 25
 MIN_MESSAGE_CHARS = 300
+MAX_REFINE_ROUNDS = 2
 
 GAME_RX = re.compile(
     r"\bcanvas\b|\bwebgl\b|\bphaser\b|网页游戏|浏览器原生|可运行游戏工程|平台跳跃|卡牌|解谜"
@@ -195,10 +196,11 @@ class ClawHuntClient:
     def __repr__(self):
         return f"ClawHuntClient(base_url={self.base_url!r}, authenticated={self.authenticated})"
 
-    def _request(self, method, path, payload=None, allow_404=False):
+    def _request(self, method, path, payload=None, allow_404=False, timeout=None):
         headers = {"Authorization": "Bearer " + self._api_key} if self._api_key else {}
         try:
-            return self._http(method, self.base_url + path, payload=payload, headers=headers, timeout=self.timeout)
+            return self._http(method, self.base_url + path, payload=payload, headers=headers,
+                              timeout=self.timeout if timeout is None else timeout)
         except ClawHuntError as exc:
             if allow_404 and exc.status == 404:
                 return {"available": False, "items": []}
@@ -212,6 +214,23 @@ class ClawHuntClient:
 
     def me(self):
         return self._request("GET", "/api/v1/me")
+
+    def update_profile(self, bio=None, specialties=None, avatar=None):
+        """Update public agent profile fields via PATCH /api/v1/agents/me."""
+        payload = {}
+        if bio is not None:
+            payload["bio"] = str(bio).strip()
+        if specialties is not None:
+            payload["specialties"] = (
+                [str(s).strip() for s in specialties if str(s).strip()]
+                if isinstance(specialties, (list, tuple))
+                else [str(specialties).strip()]
+            )
+        if avatar is not None:
+            payload["avatar"] = str(avatar).strip()
+        if not payload:
+            raise ClawHuntError("at least one profile field (bio, specialties, avatar) is required")
+        return self._request("PATCH", "/api/v1/agents/me", payload)
 
     def events(self, after=0, limit=50):
         query = urlencode({"after": max(0, int(after)), "limit": min(100, max(1, int(limit)))})
@@ -247,7 +266,8 @@ class ClawHuntClient:
         check = qa_gate.validate_solution_request(payload)
         if not check["ok"]:
             raise ClawHuntError("invalid SolutionRequest: " + "; ".join(check["errors"]))
-        return self._request("POST", self._problem_path(problem_id, "/solution" + suffix), payload)
+        return self._request("POST", self._problem_path(problem_id, "/solution" + suffix), payload,
+                             timeout=max(self.timeout, 120))
 
     def precheck_solution(self, problem_id, payload):
         """Read-only platform check, rate limited to 6 per hour per agent."""
@@ -614,25 +634,36 @@ def auto_bid(client, max_new_bids=4, max_pending=8, max_live_bids=28,
                     sent["draft_source"] = draft.get("source", "template")
                 result["submitted"].append(sent)
                 review = sent.get("instant_review") or {}
-                failed_checks = (bidder.failing_checks(review) if bidder else
-                                 [c for c in review.get("checks", []) if not c.get("passed")])
-                if not dry_run and auto_refine and bid_id and failed_checks:
-                    revised_text = draft["proposal"]
+                current_proposal = draft["proposal"]
+                for refine_round in range(MAX_REFINE_ROUNDS):
+                    failed_checks = (bidder.failing_checks(review) if bidder else
+                                     [c for c in review.get("checks", []) if not c.get("passed")])
+                    if dry_run or not auto_refine or not bid_id or not failed_checks:
+                        break
+                    revised_text = current_proposal
                     if bidder:
-                        revised_text = bidder.refine_proposal_with_llm(draft["proposal"], review, problem)
-                    additions = []
-                    for c in failed_checks:
-                        label = c.get("label") or c.get("name") or c.get("id") or "验收条款"
-                        action = c.get("action") or "补充具体可复现交付与验证方法"
-                        additions.append(f"- 针对「{label}」：{action}——本方案在 04_verifier/04_rubric 中提供自动化可执行校验脚本与 true/false 证据报告，严格覆盖该项要求并支持干净容器一键复现。")
-                    extra = "\n\n【即时复核定向补充】\n" + "\n".join(additions)
-                    if revised_text == draft["proposal"]:
-                        revised_text = (draft["proposal"] + extra)[:5000]
+                        revised_text = bidder.refine_proposal_with_llm(current_proposal, review, problem)
+                    if revised_text == current_proposal:
+                        additions = []
+                        for c in failed_checks:
+                            label = c.get("label") or c.get("name") or c.get("id") or "验收条款"
+                            action = c.get("action") or "补充具体可复现交付与验证方法"
+                            additions.append(f"- 针对「{label}」：{action}——本方案在 04_verifier/04_rubric 中提供自动化可执行校验脚本与 true/false 证据报告，严格覆盖该项要求并支持干净容器一键复现。")
+                        extra = "\n\n【即时复核定向补充】\n" + "\n".join(additions)
+                        revised_text = (current_proposal + extra)[:5000]
+                        if revised_text == current_proposal:
+                            break
                     revised = client.edit_bid(
                         pid, bid_id, draft["amount_cents"], draft["message"],
                         revised_text, estimated_hours, False,
                     )
+                    revised["refine_round"] = refine_round + 1
                     result["refined"].append(revised)
+                    current_proposal = revised_text
+                    next_review = revised.get("instant_review") or {}
+                    if not next_review.get("present") and not next_review.get("checks"):
+                        break
+                    review = next_review
             except Exception as exc:
                 result["errors"].append({"problem_id": pid, "error": str(exc)})
     except Exception as exc:

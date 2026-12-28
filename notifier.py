@@ -33,6 +33,20 @@ class Notifier:
         except Exception:return False
         if ok and not urgent:self.db.set_meta("notify_count:"+now.strftime("%Y-%m-%d"),int(self.db.get_meta("notify_count:"+now.strftime("%Y-%m-%d")) or 0)+1)
         return ok
+    def request_review(self,title,purpose,notify_text=""):
+        """Wake the main agent via local brain hub (wake_set 1m) for final review before submitting."""
+        woke,notified=False,False
+        try:
+            with open(self.key_file,"r",encoding="utf-8") as f:key=f.read().strip()
+        except OSError:key=""
+        if key:
+            gw_base=(os.environ.get("LX_BOUNTY_GW_BASE") or os.environ.get("GW_BASE") or "http://127.0.0.1:8787").rstrip("/")
+            payload={"name":"wake_set","arguments":{"when":"1m","purpose":f"【{title}】\n{purpose}"[:1800]},"confirm_external":False}
+            try:woke=bool(self.post_fn(gw_base+"/brain/hub/tool-call",payload,key))
+            except Exception:woke=False
+        if notify_text:
+            notified=self.notify(notify_text,urgent=True)
+        return {"woke":woke,"notified":notified}
     def send_payout_alert(self,alert):
         text="链上到账：{chain} {asset} +{delta:.2f}（余额 {new_balance:.2f}）地址 {address}".format(**alert)
         return self.notify(text,urgent=True)
