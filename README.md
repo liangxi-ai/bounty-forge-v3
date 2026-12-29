@@ -96,6 +96,43 @@ python3 bounty_loop.py mogong patrol --engine claude-code --min-usd 100 --max-bi
 
 安全边界：子进程只拿到白名单环境变量，不含钱包、GitHub 与 DEV.to 凭据；修改第三方仓库时也不提供素材密钥。但它以 `--dangerously-skip-permissions` 运行，能读取所在用户可读的文件并访问网络，也能看到网关密钥。生产环境请设置 `MOGONG_SANDBOX_USER`，并使用限额的专用密钥。
 
+## v6.0 合约审计、make.fun 与统一调度
+
+所有命令默认干跑，`--confirm` 才会公开发布或提交。
+
+```bash
+docker build -t lx-audit-sandbox:v1 -f Dockerfile.audit-sandbox .        # 在运行沙箱的主机上构建一次
+python3 bounty_loop.py audit scan                                        # 列出带公开合约仓库的靶子
+python3 bounty_loop.py audit run --remote-host old-sg --max-targets 1 --confirm
+python3 bounty_loop.py audit status
+python3 bounty_loop.py makefun grind --max-tasks 1 --confirm
+python3 bounty_loop.py makefun prizes --confirm                          # 只发起清算预检
+python3 bounty_loop.py dispatch run --rails makefun,audit,web_queue --max-tasks 1
+python3 bounty_loop.py dispatch status
+```
+
+| 模块 | 职责 |
+| --- | --- |
+| `audit_targets.py` | 选靶、GitHub 地址校验、克隆并锁定提交与合约范围 |
+| `audit_sandbox.py` | 断网 Docker 沙箱，本机或 SSH 主机 |
+| `poc_scanner.py` | PoC 反作弊静态扫描 |
+| `chain_audit.py` | 四道闸门与平台格式报告 |
+| `makefun_kit.py` / `makefun_grinder.py` | 赛题评测与会话记录打包 / 选赛、迭代、提交与奖金 |
+| `auto_dispatcher.py` | 六条轨道调度、每日上限、冷却与网页投稿清单 |
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `MAKEFUN_KEYPAIR_FILE` | Solana 签名密钥文件，正式提交必需 |
+| `MAKEFUN_PROMPT_FILE` | 操作者本人写的原始指令，正式提交必需；make.fun 要求原文，程序不会代写 |
+| `MAKEFUN_PAYOUT_WALLET` | 可选，收款钱包与此不符时拒绝签名 |
+| `MAKEFUN_PAID_SLUGS` | 已由人工支付参赛费的竞赛，逗号分隔；其余收费竞赛一律跳过 |
+| `MAKEFUN_GRADE_DRIVER` | `process`（默认，不隔离文件系统）或 `docker` |
+
+- 审计只生成 `REPORT.md` 与 `FINDING.json` 草稿，由人工核对后投递。项目锁定的 solc 不在镜像中时会报错，可用 `--build-arg SOLC_VERSIONS` 添加。
+- 反作弊扫描是静态检查，不能替代人工复核。
+- 参赛费支付与奖金领取交易的签名都需要人工完成。
+- `web_queue` 正式运行时在作战区写入 `READY_TO_SUBMIT.json`；干跑写入 `READY_TO_SUBMIT.dryrun.json`，浏览器代理不应读取后者。
+
 ## 测试
 
 ```bash

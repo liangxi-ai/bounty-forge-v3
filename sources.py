@@ -83,6 +83,11 @@ def fetch_sherlock_contests():
                 out.append(_base("sherlock",cid,x.get("title"),"",f"https://audits.sherlock.xyz/contests/{cid}","audit","crypto",x.get("token"),x.get("prize_pool") or x.get("rewards"),x.get("ends_at"),0,0,"",{**x,"desc_snippet":_clean(x.get("short_description"))[:SNIPPET_MAX],"submissions_unknown":True}))
         return out
     return _safe(run)
+_GITHUB_URL=re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+(?:/(?:tree|blob)/[A-Za-z0-9._/-]+)?")
+def _repo_urls(*parts):
+    """Distinct GitHub links in the scope a program publishes, for the audit pipeline."""
+    found=_GITHUB_URL.findall(json.dumps(parts,ensure_ascii=False))
+    return list(dict.fromkeys(u.rstrip(".") for u in found))[:300]
 def fetch_cantina_competitions():
     def run():
         out=[]; seen=set()
@@ -106,6 +111,9 @@ def fetch_cantina_competitions():
                 warns=[f"需缴纳提交押金：{fee:g} {x.get('currencyCode') or 'USDC'}"] if fee>0 else []
                 raw={k:v for k,v in x.items() if k not in ("assetGroups","instructions")}
                 raw["entry_count"]=x.get("totalFindings") or 0
+                # Assets are the scope; the instructions also link audits and docs, so they are a fallback.
+                assets=[g.get("assets") for g in x.get("assetGroups") or [] if isinstance(g,dict) and g.get("outOfScope") is not True]
+                raw["repo_urls"]=_repo_urls(assets) or _repo_urls(x.get("instructions"))
                 # An evergreen bug bounty advertises its ceiling, not a pot that will be paid out.
                 if ep=="bounties":raw["reward_is_max"]=True
                 out.append(_base("cantina",cid,x.get("name"),(x.get("company") or {}).get("name",""),x.get("url"),"audit","crypto",x.get("currencyCode"),x.get("totalRewardPot"),_iso(end),x.get("totalFindings") or 0,x.get("kycRequired"),"",raw,warns))
@@ -265,6 +273,7 @@ def fetch_immunefi_bounties():
             warns=["Immunefi 按漏洞严重级别赔付，标注金额为上限而非期望收益"] if not pool else []
             if "Pay to Submit" in features:warns.append("Pay to Submit：提交报告需先付费")
             raw={"region":"Global","desc_snippet":_clean(x.get("description") or x.get("programOverview"))[:SNIPPET_MAX],"features":features,"eligibility":x.get("eligibilityCriteria") or [],"language":x.get("language") or [],"programType":x.get("programType") or [],"launchDate":x.get("launchDate"),"updatedDate":x.get("updatedDate"),"reward_is_max":not pool,"submissions_unknown":True}
+            raw["repo_urls"]=_repo_urls([a.get("url") for a in x.get("assets") or [] if isinstance(a,dict) and a.get("type")=="smart_contract"])
             slug=x["slug"]
             out.append(_base("immunefi",slug,f"{x['project']} Bug Bounty",x["project"],f"https://immunefi.com/bug-bounty/{slug}/information/","audit","crypto",x.get("rewardsToken"),reward,end,0,0,"",raw,warns))
         return out

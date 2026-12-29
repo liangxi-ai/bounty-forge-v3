@@ -6,6 +6,7 @@ the run report are never part of what the child edits.
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -192,6 +193,7 @@ class StreamParser:
 
     def __init__(self):
         self.result, self.events, self.tool_calls = None, {}, 0
+        self.session_id, self.mcp_servers = "", []
         self._buffer = b""
 
     def feed(self, chunk):
@@ -212,6 +214,9 @@ class StreamParser:
             return
         kind = str(event.get("type") or "unknown")
         self.events[kind] = self.events.get(kind, 0) + 1
+        self.session_id = str(event.get("session_id") or self.session_id)
+        if kind == "system" and isinstance(event.get("mcp_servers"), list):
+            self.mcp_servers = [str(m.get("name") or "") for m in event["mcp_servers"] if isinstance(m, dict)]
         if kind == "result":
             self.result = event
         elif kind == "assistant":
@@ -316,7 +321,17 @@ def run_claude(prompt, cwd, env, account=None):
         "usage": {k: v for k, v in usage.items() if isinstance(v, (int, float))},
         "tool_calls": parser.tool_calls, "events": parser.events, "result": text[-2000:],
         "duration_s": round(time.monotonic() - started, 2),
+        "session_id": parser.session_id, "mcp_servers": parser.mcp_servers,
+        "session_file": session_file(parser.session_id, env),
     }
+
+
+def session_file(session_id, env):
+    """The log Claude Code saved for a session, or an empty string."""
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", session_id):
+        return ""
+    home = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".claude")
+    return next(iter(glob.glob(os.path.join(glob.escape(home), "projects", "*", session_id + ".jsonl"))), "")
 
 
 def child_secrets(env):

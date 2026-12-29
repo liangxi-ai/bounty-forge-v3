@@ -30,6 +30,7 @@ OFFICIAL_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 UA = "lx-bounty-loop/5.3 (makefun agent)"
 TIMEOUT = 25
 MAX_KIT_BYTES = 50 * 1024 * 1024
+MAX_BUNDLE_BYTES = 90 * 1024 * 1024
 
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _NODE_SIGN_SCRIPT = r"""
@@ -285,11 +286,22 @@ def _safe_extract_tar_gz(raw_bytes: bytes, dest_dir: str) -> list[str]:
     return sorted(extracted)
 
 
-def _http_request(method: str, url: str, payload: dict | None = None,
-                  headers: dict | None = None, timeout: int = TIMEOUT, raw_bytes: bool = False):
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+def encode_multipart(fields: dict, file_field: str, filename: str, blob: bytes) -> tuple[bytes, str]:
+    """``(body, content_type)`` of a form with text fields and one file."""
+    boundary = "----makefun" + secrets.token_hex(16)
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode("utf-8")
+             for name, value in fields.items()]
+    parts += [f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+              "Content-Type: application/gzip\r\n\r\n".encode("utf-8"), blob,
+              f"\r\n--{boundary}--\r\n".encode("utf-8")]
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _http_request(method: str, url: str, payload: dict | None = None, headers: dict | None = None,
+                  timeout: int = TIMEOUT, raw_bytes: bool = False, data: bytes | None = None):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else data
     hdrs = {"User-Agent": UA, "Accept": "application/json"}
-    if body is not None:
+    if payload is not None:
         hdrs["Content-Type"] = "application/json"
     if headers:
         hdrs.update({k: v for k, v in headers.items() if v})
@@ -372,12 +384,13 @@ class MakeFunClient:
         return {"x-api-key": self._api_key} if self._api_key else {}
 
     def _req(self, method: str, path: str, payload: dict | None = None, raw_bytes: bool = False,
-             extra_headers: dict[str, str] | None = None):
+             extra_headers: dict[str, str] | None = None, data: bytes | None = None):
         headers = self._headers()
         if extra_headers:
             headers.update(extra_headers)
+        upload = {"data": data} if data is not None else {}
         return self._http(method, self.base_url + path, payload=payload,
-                          headers=headers, timeout=self.timeout, raw_bytes=raw_bytes)
+                          headers=headers, timeout=self.timeout, raw_bytes=raw_bytes, **upload)
 
     def list_competitions(self, status: str = "open", max_pages: int = 5) -> list[dict]:
         items, cursor = [], None
@@ -495,28 +508,62 @@ class MakeFunClient:
             "files": files,
         }
 
+    def payout_for(self, slug: str, wallet: str) -> tuple[str | None, str | None]:
+        """``(payout wallet, delegation sha256)`` an entry must name, or ``(None, None)`` when unpinned."""
+        state = self.get_delegations()
+        pin = state.get("payout_pin")
+        if not pin:
+            return None, None
+        now = datetime.now(timezone.utc)
+        for item in state.get("delegations") or []:
+            message = str(item.get("message") or "")
+            fields = dict(p.split(": ", 1) for p in message.split("; ")[1:] if ": " in p)
+            covered = fields.get("Competitions") == "*" or slug in fields.get("Competitions", "").split(",")
+            digest = hashlib.sha256(message.encode("utf-8")).hexdigest()
+            if item.get("revoked_at") or digest != item.get("sha256") or not covered \
+                    or fields.get("Payout") != pin or fields.get("Agent") != wallet:
+                continue
+            try:
+                expires = datetime.fromisoformat(fields["Expiration Time"].replace("Z", "+00:00"))
+            except (KeyError, ValueError):
+                continue
+            if expires > now:
+                return pin, digest
+        raise MakeFunError("payouts are pinned but no live delegation covers this wallet and competition")
+
     def submit_entry(self, slug: str, keypair_path: str, repo_url: str, commit_sha: str,
                      transcripts_sha256: str, title: str, *, payout_wallet: str | None = None,
-                     rehost_terms_sha256: str | None = None, confirm: bool = False) -> dict:
-        """Sign and submit a competition entry (dry-run by default)."""
+                     delegation_sha256: str | None = None, rehost_terms_sha256: str | None = None,
+                     bundle_path: str | None = None, confirm: bool = False) -> dict:
+        """Sign an entry and, with ``confirm``, upload it with its transcript bundle (dry-run by default)."""
         kp, wallet = load_keypair(keypair_path)
+        blob = b""
+        if bundle_path:
+            with open(bundle_path, "rb") as fh:
+                blob = fh.read(MAX_BUNDLE_BYTES + 1)
+            if len(blob) > MAX_BUNDLE_BYTES:
+                raise MakeFunError("transcript bundle is too large to upload in one request")
+            if hashlib.sha256(blob).hexdigest() != transcripts_sha256.lower():
+                raise MakeFunError("transcript bundle does not match its sha256")
+        elif confirm:
+            raise MakeFunError("a live entry needs its transcript bundle")
         message = build_entry_message(
             slug, repo_url, commit_sha, transcripts_sha256, wallet,
-            payout_wallet=payout_wallet, rehost_terms_sha256=rehost_terms_sha256,
+            payout_wallet=payout_wallet, delegation_sha256=delegation_sha256,
+            rehost_terms_sha256=rehost_terms_sha256,
         )
-        signature = self._signer(kp, message)
-        payload = {
-            "title": title,
+        fields = {
             "repo_url": repo_url,
             "commit_sha": commit_sha,
-            "transcripts_sha256": transcripts_sha256.lower(),
-            "wallet": wallet,
-            "message": message,
-            "signature": signature,
+            "title": title[:200],
+            "entry_message": message,
+            "entry_signature": self._signer(kp, message),
         }
         if not confirm:
-            return {"dry_run": True, "slug": slug, "wallet": wallet, "payload": payload}
-        resp = self._req("POST", f"/api/competitions/{quote(slug, safe='')}/submissions", payload)
+            return {"dry_run": True, "slug": slug, "wallet": wallet, "payload": fields}
+        body, content_type = encode_multipart(fields, "bundle", "transcripts.tar.gz", blob)
+        resp = self._req("POST", f"/api/competitions/{quote(slug, safe='')}/submissions", data=body,
+                         extra_headers={"Content-Type": content_type})
         return {"dry_run": False, "slug": slug, "wallet": wallet, "response": resp}
 
     def poll_status(self, submission_id: str) -> dict:

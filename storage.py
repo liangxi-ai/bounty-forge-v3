@@ -21,6 +21,11 @@ OPEN_STATUSES = ("discovered", "shortlisted")
 DELIVERY_STATUSES = ("drafted", "pending_review", "qa_failed", "precheck_failed", "submitting", "submitted", "failed")
 # "submitting" is written before the external call, so a crash can never cause a resend.
 LIVE_DELIVERY_STATUSES = ("submitting", "submitted")
+AUDIT_STATUSES = ("scanned", "clean", "rejected", "failed", "verified")
+AUDIT_FIELDS = ("repo_url", "commit_sha", "title", "severity", "fingerprint", "report_dir", "gates_json", "error")
+MAKEFUN_STATUSES = ("skipped", "no_improvement", "qa_failed", "drafted", "submitting", "submitted", "failed")
+MAKEFUN_FIELDS = ("baseline_score", "score", "metric", "direction", "repo_url", "commit_sha", "submission_id",
+                  "stage", "error")
 DELIVERY_FIELDS = ("opp_uid", "repo_url", "commit_sha", "submission_url", "qa_passed", "precheck_ok", "error")
 
 _SCHEMA = """
@@ -126,6 +131,48 @@ CREATE TABLE IF NOT EXISTS autopilot_runs (
     summary_json TEXT,
     error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS audit_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opp_uid TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    status TEXT NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 1,
+    repo_url TEXT,
+    commit_sha TEXT,
+    title TEXT,
+    severity TEXT,
+    fingerprint TEXT,
+    report_dir TEXT,
+    gates_json TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_findings_target ON audit_findings(opp_uid, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_findings_verified
+    ON audit_findings(fingerprint) WHERE status = 'verified' AND dry_run = 0;
+
+CREATE TABLE IF NOT EXISTS makefun_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL,
+    status TEXT NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 1,
+    baseline_score REAL,
+    score REAL,
+    metric TEXT,
+    direction TEXT,
+    repo_url TEXT,
+    commit_sha TEXT,
+    submission_id TEXT,
+    stage TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_makefun_runs_slug ON makefun_runs(slug, updated_at);
 
 CREATE TABLE IF NOT EXISTS meta (
     k TEXT PRIMARY KEY,
@@ -549,6 +596,58 @@ class Storage:
 
     def list_autopilot_runs(self, limit=10):
         return self._rows("SELECT * FROM autopilot_runs ORDER BY id DESC LIMIT ?", (int(limit),))
+
+    # -- audits and make.fun runs ------------------------------------------
+    def _record_run(self, table, required, status, statuses, allowed, dry_run, row_id, now_ts, fields):
+        if status not in statuses:
+            raise ValueError("invalid %s status: %s" % (table, status))
+        unknown = set(fields) - set(allowed)
+        if unknown:
+            raise ValueError("unknown %s fields: %s" % (table, ", ".join(sorted(unknown))))
+        now = int(now_ts if now_ts is not None else time.time())
+        values = {k: v for k, v in fields.items() if v is not None}
+        if "error" in values:
+            values["error"] = str(values["error"])[:1000]
+        values.update(status=status, dry_run=1 if dry_run else 0, updated_at=now)
+        if row_id is not None:
+            cur = self._execute(
+                "UPDATE %s SET %s WHERE id = ?" % (table, ", ".join("%s = ?" % k for k in values)),
+                (*values.values(), int(row_id)))
+            if cur.rowcount == 0:
+                raise KeyError(row_id)
+            return int(row_id)
+        values.update(required, created_at=now)
+        return self._execute(
+            "INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(values), ", ".join("?" for _ in values)),
+            tuple(values.values())).lastrowid
+
+    def record_audit(self, opp_uid, platform, status, dry_run=True, audit_id=None, now_ts=None, **fields):
+        """Insert or update one audit row; a second live verified row for a fingerprint raises IntegrityError."""
+        if "gates_json" in fields:
+            fields["gates_json"] = _json_text(fields["gates_json"], "{}")
+        return self._record_run("audit_findings", {"opp_uid": str(opp_uid), "platform": str(platform)}, status,
+                                AUDIT_STATUSES, AUDIT_FIELDS, dry_run, audit_id, now_ts, fields)
+
+    def list_audits(self, status=None, opp_uid=None, limit=50):
+        clauses, params = ["1 = 1"], []
+        for column, value in (("status", status), ("opp_uid", opp_uid)):
+            if value is not None:
+                clauses.append(column + " = ?")
+                params.append(str(value))
+        return self._rows("SELECT * FROM audit_findings WHERE %s ORDER BY id DESC LIMIT ?" % " AND ".join(clauses),
+                          (*params, int(limit)))
+
+    def has_verified_finding(self, fingerprint):
+        return bool(self._rows("SELECT 1 FROM audit_findings WHERE fingerprint = ? AND status = 'verified' "
+                               "AND dry_run = 0 LIMIT 1", (str(fingerprint),)))
+
+    def record_makefun_run(self, slug, status, dry_run=True, run_id=None, now_ts=None, **fields):
+        return self._record_run("makefun_runs", {"slug": str(slug)}, status, MAKEFUN_STATUSES, MAKEFUN_FIELDS,
+                                dry_run, run_id, now_ts, fields)
+
+    def list_makefun_runs(self, slug=None, limit=50):
+        where, params = ("WHERE slug = ? ", (str(slug),)) if slug else ("", ())
+        return self._rows("SELECT * FROM makefun_runs %sORDER BY id DESC LIMIT ?" % where, (*params, int(limit)))
 
     # -- meta ------------------------------------------------------------
     def get_meta(self, key):

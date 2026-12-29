@@ -12,11 +12,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
+import auto_dispatcher
+import chain_audit
 import clawhunt_agent
 import craft_router
 import delivery_engine
 import intel_bridge
 import llm_bidder
+import makefun_grinder
 import mogong_runner
 import multimodal_kit
 import notifier
@@ -958,10 +961,95 @@ def _cmd_clawhunt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    with storage.Storage() as db:
+        if args.audit_cmd == "scan":
+            res = {"targets": [
+                {k: t[k] for k in ("uid", "title", "url", "reward_usd", "score", "deadline_ts", "repos")}
+                for t in chain_audit.pick_targets(db, args.limit, args.min_usd)]}
+        elif args.audit_cmd == "status":
+            res = chain_audit.audit_status(db)
+        else:
+            res = chain_audit.run_audit(
+                db, max_targets=args.max_targets, confirm=args.confirm, notify_fn=_notify_fn(db, args.confirm),
+                secret_dir=args.secret_dir, remote_host=args.remote_host, min_usd=args.min_usd)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.audit_cmd == "scan":
+        if not res["targets"]:
+            print("暂无带公开合约仓库的审计靶子，先运行 tick 扫描。")
+        for t in res["targets"]:
+            print(f"[{t['score']:3.0f}] ${t['reward_usd'] or 0:g} {t['title'][:60]} ({t['uid']})\n"
+                  f"   ↳ {', '.join(r['repo'] for r in t['repos'][:3])}")
+    elif args.audit_cmd == "status":
+        print("审计统计：", json.dumps(res["counts"]))
+        for a in res["audits"]:
+            print(f"  {_fmt_ts(a['updated_at'])} {a['opp_uid']} {a['status']}{'（干跑）' if a['dry_run'] else ''} "
+                  f"{a['severity'] or ''} {a['title'] or a['error'] or ''}".rstrip())
+    else:
+        _print_rail(res)
+    return 1 if args.audit_cmd == "run" and res["errors"] else 0
+
+
+def _print_dispatch_status(res: dict) -> None:
+    for rail, limit in res["limits"].items():
+        print(f"{rail}: 近 24 小时 {limit['used_24h']}/{limit['daily_cap']} | 冷却剩余 {limit['cooldown_s'] // 60} 分钟")
+    for item in res["ready_to_submit"]:
+        print(f"待网页投稿：{item['uid']} {item['manifest']}")
+    for r in res["runs"]:
+        print(f"  #{r['id']} {_fmt_ts(r['started_at'])} {r['rails']}{'（干跑）' if r['dry_run'] else ''} "
+              f"处理 {r['attempted']} 提交 {r['submitted']} {r['error'] or ''}".rstrip())
+
+
+def _cmd_dispatch(args: argparse.Namespace) -> int:
+    with storage.Storage() as db:
+        if args.dispatch_cmd == "status":
+            res = auto_dispatcher.dispatch_status(db)
+        else:
+            rails = tuple(dict.fromkeys(r.strip() for r in args.rails.split(",") if r.strip()))
+            try:
+                res = auto_dispatcher.run_dispatch(
+                    db, rails=rails, max_tasks=args.max_tasks, confirm=args.confirm,
+                    notify_fn=_notify_fn(db, args.confirm), secret_dir=args.secret_dir, engine=args.engine,
+                    remote_host=args.remote_host, min_usd=args.min_usd, review_fn=_review_fn(db, args.confirm))
+            except ValueError as exc:
+                print(f"dispatch 失败：{exc}", file=sys.stderr)
+                return 2
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.dispatch_cmd == "status":
+        _print_dispatch_status(res)
+    else:
+        for rail in res["rails"].values():
+            _print_rail(rail)
+        for error in res["errors"]:
+            print(f"轨道异常：{error}", file=sys.stderr)
+    return 1 if res.get("errors") else 0
+
+
+def _makefun_grind(args: argparse.Namespace, client) -> int:
+    with storage.Storage() as db:
+        res = makefun_grinder.run_grind(
+            db, max_tasks=args.max_tasks, confirm=args.confirm, notify_fn=_notify_fn(db, args.confirm), client=client,
+            secret_dir=args.secret_dir)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        _print_rail(res)
+    return 0
+
+
+def _makefun_sweep(args: argparse.Namespace, client) -> dict:
+    with storage.Storage() as db:
+        return makefun_grinder.sweep_prizes(client, confirm=True, notify_fn=_notify_fn(db, True))
+
+
 def _cmd_makefun(args: argparse.Namespace) -> int:
     action = args.makefun_cmd
     client = rail_makefun.MakeFunClient(credentials_file=getattr(args, "credentials_file", None))
     try:
+        if action == "grind":
+            return _makefun_grind(args, client)
         if action == "scan":
             items = sources.fetch_makefun_competitions()
             scored = [
@@ -977,7 +1065,7 @@ def _cmd_makefun(args: argparse.Namespace) -> int:
         elif action == "pin-status":
             res = client.get_delegations()
         elif action == "prizes":
-            res = client.list_prizes()
+            res = _makefun_sweep(args, client) if args.confirm else client.list_prizes()
         elif action == "status":
             res = client.poll_status(args.submission_id)
         else:  # pragma: no cover
@@ -1297,14 +1385,53 @@ def build_parser() -> argparse.ArgumentParser:
     mf_pn.add_argument("--json", action="store_true")
     mf_pn.set_defaults(func=_cmd_makefun)
     mf_pz = mf_sub.add_parser("prizes", help="查看可领奖的 USDC 奖金与参赛列表")
+    mf_pz.add_argument("--confirm", action="store_true", help="为可领奖金发起清算预检（不签名、不上链）")
     mf_pz.add_argument("--credentials-file", default=None)
     mf_pz.add_argument("--json", action="store_true")
     mf_pz.set_defaults(func=_cmd_makefun)
+    mf_gr = mf_sub.add_parser("grind", help="自动选赛、超越基线并提交（默认干跑，--confirm 才公开提交）")
+    mf_gr.add_argument("--max-tasks", type=int, default=1)
+    mf_gr.add_argument("--confirm", action="store_true")
+    mf_gr.add_argument("--credentials-file", default=None)
+    mf_gr.add_argument("--secret-dir", default=None)
+    mf_gr.add_argument("--json", action="store_true")
+    mf_gr.set_defaults(func=_cmd_makefun)
     mf_st = mf_sub.add_parser("status", help="查询某条提交的评分/检验状态")
     mf_st.add_argument("submission_id")
     mf_st.add_argument("--credentials-file", default=None)
     mf_st.add_argument("--json", action="store_true")
     mf_st.set_defaults(func=_cmd_makefun)
+
+    p_au = sub.add_parser("audit", help="断网沙箱合约审计与 Foundry PoC 验证")
+    au_sub = p_au.add_subparsers(dest="audit_cmd", required=True)
+    au_sc = au_sub.add_parser("scan", help="列出可审计的公开合约靶子（不克隆）")
+    au_sc.add_argument("--limit", type=int, default=10)
+    au_run = au_sub.add_parser("run", help="审计最优靶子（只生成报告草稿，绝不自动投递或上链）")
+    au_run.add_argument("--remote-host", default=None, help="在该 SSH 主机的 Docker 中运行沙箱，例如 old-sg")
+    au_run.add_argument("--max-targets", type=int, default=1)
+    au_run.add_argument("--confirm", action="store_true", help="正式入库并推送告警")
+    au_run.add_argument("--secret-dir", default=None)
+    au_st = au_sub.add_parser("status", help="查看审计记录与各闸门结果")
+    for au in (au_sc, au_run):
+        au.add_argument("--min-usd", type=float, default=1000.0)
+    for au in (au_sc, au_run, au_st):
+        au.add_argument("--json", action="store_true")
+        au.set_defaults(func=_cmd_audit)
+
+    p_dp = sub.add_parser("dispatch", help="统一调度全部轨道")
+    dp_sub = p_dp.add_subparsers(dest="dispatch_cmd", required=True)
+    dp_run = dp_sub.add_parser("run", help="执行一轮（默认干跑，--confirm 才对外提交）")
+    dp_run.add_argument("--rails", default=",".join(auto_dispatcher.RAILS))
+    dp_run.add_argument("--max-tasks", type=int, default=1, help="每条轨道的任务上限")
+    dp_run.add_argument("--min-usd", type=float, default=50.0)
+    dp_run.add_argument("--engine", default="auto", choices=mogong_runner.ENGINES)
+    dp_run.add_argument("--remote-host", default=None)
+    dp_run.add_argument("--confirm", action="store_true")
+    dp_run.add_argument("--secret-dir", default=None)
+    dp_st = dp_sub.add_parser("status", help="查看额度、冷却、待投稿清单与最近运行")
+    for dp in (dp_run, dp_st):
+        dp.add_argument("--json", action="store_true")
+        dp.set_defaults(func=_cmd_dispatch)
 
     p_ap = sub.add_parser("autopilot", help="全自动解题、验收与提交")
     ap_sub = p_ap.add_subparsers(dest="autopilot_cmd", required=True)
