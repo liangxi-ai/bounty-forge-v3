@@ -100,6 +100,7 @@ def pirten_config(secret_dir=None):
         "api_key": api_key,
         "primary_model": _env("MOGONG_PIRTEN_MODEL", default=pirten_bridge.DEFAULT_PRIMARY_MODEL),
         "secondary_model": _env("MOGONG_PIRTEN_FALLBACK_MODEL", default=pirten_bridge.DEFAULT_SECONDARY_MODEL),
+        "reasoning_effort": _env("MOGONG_PIRTEN_REASONING_EFFORT", default=pirten_bridge.DEFAULT_REASONING_EFFORT),
     }
 
 
@@ -163,6 +164,9 @@ def child_env(media=True, secret_dir=None, account=None, tmpdir=None):
     env.update(ANTHROPIC_BASE_URL=conf["base_url"], ANTHROPIC_API_KEY=conf["api_key"],
                ANTHROPIC_MODEL=conf["model"], ANTHROPIC_DEFAULT_SONNET_MODEL=conf["model"],
                ANTHROPIC_DEFAULT_OPUS_MODEL=conf["model"])
+    effort = _env("MOGONG_EFFORT")
+    if effort:
+        env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
     if account:
         env["HOME"] = account.pw_dir
     if tmpdir:
@@ -176,6 +180,9 @@ def build_command(model):
     turns = _env_int("MOGONG_MAX_TURNS", 0)
     if turns:
         cmd += ["--max-turns", str(turns)]
+    effort = _env("MOGONG_EFFORT")
+    if effort:
+        cmd += ["--effort", effort]
     return [*cmd, "--model", model]
 
 
@@ -543,6 +550,7 @@ def _engineer(brief, root, guard, repo, media, feedback, secret_dir, skills_dir)
             secondary_model=pconf["secondary_model"],
             fallback_base_url=gconf["base_url"],
             fallback_api_key=gconf["api_key"],
+            reasoning_effort=pconf["reasoning_effort"],
         )
     try:
         if bridge is not None:
@@ -707,6 +715,8 @@ def doctor(secret_dir=None):
             "pirten_key_configured": bool(pconf["api_key"]),
             "pirten_model": pconf["primary_model"],
             "pirten_fallback_model": pconf["secondary_model"],
+            "pirten_reasoning_effort": pconf["reasoning_effort"],
+            "claude_effort": _env("MOGONG_EFFORT"),
         },
         "sandbox_user": account.pw_name if account else "",
         "limits": limits,

@@ -542,6 +542,19 @@ class MediaTests(MogongCase):
         self.assertEqual(workshop.attach_media({"title": "SQL report"}, root, media_first=True)["files"],
                          ["assets/MANIFEST_MEDIA.json"])
 
+    def test_generic_procurement_title_skips_blind_cover_image(self):
+        os.environ["LX_BOUNTY_MEDIA_KEY"] = KEY
+        called = []
+        self.serve({"POST /v1/images/generations": lambda *a, **k: called.append("img") or {"data": [{"url": "/i.png"}]}})
+        root = os.path.join(self.tmp, "generic")
+        res = workshop.attach_media(
+            {"title": "[客户代发] B3 可运行游戏工程·商业化上线项目·困难·#07645（平台托管 $110）"},
+            root, media_first=True,
+        )
+        self.assertEqual(called, [])
+        self.assertEqual(res["files"], ["assets/MANIFEST_MEDIA.json"])
+        self.assertEqual(res["manifest"]["assets"], [])
+
 
 class RailEngineTests(MogongCase):
     """The v4 rail fixtures, driven through Claude Code instead of the LLM."""

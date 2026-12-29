@@ -24,6 +24,7 @@ import qa_gate
 DEFAULT_PIRTEN_BASE = "https://api.pirten.com"
 DEFAULT_PRIMARY_MODEL = "gpt-6.3-astra"
 DEFAULT_SECONDARY_MODEL = "gpt-6.2-sol"
+DEFAULT_REASONING_EFFORT = "xhigh"
 UPSTREAM_TIMEOUT = 120
 MAX_IMAGE_TURNS = 2
 UA = "lx-mogong-pirten-bridge/1.0"
@@ -180,7 +181,7 @@ def _convert_tool_choice(choice):
     return None
 
 
-def anthropic_to_responses(body: dict, model: str) -> dict:
+def anthropic_to_responses(body: dict, model: str, reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> dict:
     """Convert an Anthropic ``/v1/messages`` payload into an OpenAI ``/v1/responses`` payload."""
     instructions = _text_from_blocks(body.get("system")) if body.get("system") is not None else ""
     input_items: list[dict] = []
@@ -199,6 +200,9 @@ def anthropic_to_responses(body: dict, model: str) -> dict:
         "input": input_items,
         "stream": True,
     }
+    effort = str(reasoning_effort or "").strip().lower()
+    if effort:
+        payload["reasoning"] = {"effort": effort}
     if instructions:
         payload["instructions"] = instructions
     if isinstance(body.get("max_tokens"), int) and body["max_tokens"] > 0:
@@ -445,6 +449,7 @@ class PirtenLoopbackBridge:
         fallback_base_url: str = "",
         fallback_api_key: str = "",
         timeout: int = UPSTREAM_TIMEOUT,
+        reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     ):
         self._pirten_key = str(pirten_api_key or "").strip()
         self._pirten_base = str(pirten_base_url or DEFAULT_PIRTEN_BASE).rstrip("/").removesuffix("/v1")
@@ -452,6 +457,7 @@ class PirtenLoopbackBridge:
         self._fallback_base = str(fallback_base_url or "").rstrip("/").removesuffix("/v1")
         self._fallback_key = str(fallback_api_key or "").strip()
         self._timeout = int(timeout)
+        self._reasoning_effort = str(reasoning_effort if reasoning_effort is not None else DEFAULT_REASONING_EFFORT).strip().lower()
         self.ephemeral_token = "mogong_ephem_" + secrets.token_urlsafe(24)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -468,34 +474,43 @@ class PirtenLoopbackBridge:
         return bool(token) and hmac.compare_digest(token, self.ephemeral_token)
 
     def _open_pirten(self, body: dict, model: str):
-        payload = anthropic_to_responses(body, model)
-        req = Request(
-            f"{self._pirten_base}/v1/responses",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {self._pirten_key}",
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-                "User-Agent": UA,
-            },
-            method="POST",
-        )
-        try:
-            return urlopen(req, timeout=self._timeout)
-        except HTTPError as exc:
-            snippet = ""
+        efforts = [self._reasoning_effort] if self._reasoning_effort else [""]
+        if efforts[0] == "xhigh":
+            efforts.append("high")
+        last_exc = None
+        for idx, effort in enumerate(efforts):
+            payload = anthropic_to_responses(body, model, reasoning_effort=effort)
+            req = Request(
+                f"{self._pirten_base}/v1/responses",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {self._pirten_key}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                    "User-Agent": UA,
+                },
+                method="POST",
+            )
             try:
-                snippet = exc.read(400).decode("utf-8", "replace")
-            except OSError:
-                pass
-            raise BridgeUpstreamError(
-                qa_gate.redact_secrets(f"pirten {model} HTTP {exc.code}: {snippet}", self._secrets()),
-                status=exc.code,
-            ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise BridgeUpstreamError(
-                qa_gate.redact_secrets(f"pirten {model} unreachable: {exc}", self._secrets()),
-            ) from exc
+                return urlopen(req, timeout=self._timeout)
+            except HTTPError as exc:
+                snippet = ""
+                try:
+                    snippet = exc.read(400).decode("utf-8", "replace")
+                except OSError:
+                    pass
+                last_exc = BridgeUpstreamError(
+                    qa_gate.redact_secrets(f"pirten {model} HTTP {exc.code}: {snippet}", self._secrets()),
+                    status=exc.code,
+                )
+                if exc.code == 400 and idx + 1 < len(efforts) and ("effort" in snippet.lower() or "reasoning" in snippet.lower()):
+                    continue
+                raise last_exc from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                raise BridgeUpstreamError(
+                    qa_gate.redact_secrets(f"pirten {model} unreachable: {exc}", self._secrets()),
+                ) from exc
+        raise last_exc
 
     def _proxy_fallback(self, raw_body: bytes, want_stream: bool, handler: BaseHTTPRequestHandler) -> bool:
         if not (self._fallback_base and self._fallback_key):

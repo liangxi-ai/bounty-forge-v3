@@ -139,6 +139,21 @@ def _media_jobs(prompt, assets, secret_dir):
     }
 
 
+GENERIC_BRIEF_TITLE_RX = re.compile(
+    r"(\[客户代发\]|平台托管|可运行游戏工程|数据采集|游玩轨迹|试玩评审|评测素材|^\s*[A-Z]\d\s)",
+    re.IGNORECASE,
+)
+
+
+def _clean_media_prompt(title: str) -> str:
+    cleaned = re.sub(r"\[[^\]]*\]|（[^）]*托管[^）]*）|\([^)]*escrow[^)]*\)|#\d{3,}", " ", str(title or ""), flags=re.I)
+    return re.sub(r"\s+", " ", cleaned).strip()[:200]
+
+
+def _is_generic_brief_title(title: str) -> bool:
+    return bool(GENERIC_BRIEF_TITLE_RX.search(str(title or "")))
+
+
 def attach_media(opportunity, root, secret_dir=None, media_first=False):
     """Generate the assets a brief asks for. A media failure is reported, never fatal.
 
@@ -149,7 +164,8 @@ def attach_media(opportunity, root, secret_dir=None, media_first=False):
     plan = craft_router.plan_execution(
         opportunity, craft_router.capabilities_from_doctor(multimodal_kit.doctor(secret_dir)))
     text = " ".join(str(opportunity.get(k) or "") for k in ("title", "description"))
-    prompt = str(opportunity.get("title") or "")[:200]
+    raw_title = str(opportunity.get("title") or "")[:200]
+    prompt = _clean_media_prompt(raw_title) or raw_title
     assets, steps = os.path.join(root, "assets"), plan["steps"]
     ready = {
         "model3d": plan["model3d_provider"] == craft_router.MODEL3D_GATEWAY,
@@ -160,6 +176,10 @@ def attach_media(opportunity, root, secret_dir=None, media_first=False):
     wanted = [k for k in ("model3d", "image", "video", "tts") if k in steps]
     if "video" in wanted and not (media_first or craft_router.VIDEO_RX.search(text)):
         wanted.remove("video")
+    if _is_generic_brief_title(raw_title):
+        # Marketplace procurement titles (e.g. "[客户代发] B3 可运行游戏工程...") lack game visual themes;
+        # feeding them blindly into image/video models produces garbled mock-UI junk covers.
+        wanted = [k for k in wanted if k not in ("image", "video")]
     jobs, errors = _media_jobs(prompt, assets, secret_dir), []
     manifest = {"assets": [], "failed": [], "skipped": []}
     summary = qa_gate.redact_secrets(prompt)

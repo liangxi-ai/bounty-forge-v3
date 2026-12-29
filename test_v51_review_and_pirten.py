@@ -217,10 +217,61 @@ class PirtenBridgeServerTests(unittest.TestCase):
             doc = mogong_runner.doctor()
             self.assertEqual(doc["coding_backend"]["mode"], "pirten")
             self.assertEqual(doc["coding_backend"]["pirten_model"], "gpt-6.3-astra")
+            self.assertEqual(doc["coding_backend"]["pirten_reasoning_effort"], "xhigh")
+
+    def test_max_effort_locked_on_claude_and_pirten_responses(self):
+        out = pirten_bridge.anthropic_to_responses(
+            {"messages": [{"role": "user", "content": "hi"}]},
+            "gpt-6.3-astra",
+        )
+        self.assertEqual(out["reasoning"], {"effort": "xhigh"})
+        with mock.patch.dict(os.environ, {"MOGONG_EFFORT": "ultracode", "MOGONG_MODEL": "claude-fable-5-2"}, clear=False):
+            cmd = mogong_runner.build_command("claude-fable-5-2")
+            self.assertIn("--effort", cmd)
+            self.assertEqual(cmd[cmd.index("--effort") + 1], "ultracode")
+            self.assertEqual(cmd[cmd.index("--model") + 1], "claude-fable-5-2")
+            cenv = mogong_runner.child_env(media=False)
+            self.assertEqual(cenv["CLAUDE_CODE_EFFORT_LEVEL"], "ultracode")
 
 
 class FinalReviewGateTests(unittest.TestCase):
-    def test_notifier_request_review_calls_wake_set(self):
+    def test_notifier_request_review_prefers_gemini_workspace_wakeup(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = storage.Storage(os.path.join(td, "b.db"))
+            key_file = os.path.join(td, "hub.key")
+            gem_tok = os.path.join(td, "launch.token")
+            s1 = os.path.join(td, "dsh-active.json")
+            s2 = os.path.join(td, "ui-active.json")
+            with open(key_file, "w", encoding="utf-8") as fh:
+                fh.write("lxh_test_hub_key")
+            with open(gem_tok, "w", encoding="utf-8") as fh:
+                fh.write("gem_test_token")
+            with open(s1, "w", encoding="utf-8") as fh:
+                json.dump({"uiSessionId": "session-newest-123", "updatedAt": 200}, fh)
+            with open(s2, "w", encoding="utf-8") as fh:
+                json.dump({"uiSessionId": "gem-older-456", "updatedAt": 100}, fh)
+            hub_calls, gem_calls = [], []
+
+            n = notifier.Notifier(
+                db, key_file=key_file,
+                post_fn=lambda url, payload, key: hub_calls.append((url, payload, key)) or True,
+                gem_token_file=gem_tok,
+                gem_post_fn=lambda url, payload, tok: gem_calls.append((url, payload, tok)) or True,
+                gem_session_files=(s1, s2),
+            )
+            res = n.request_review("待审 #16657", "请审源码", notify_text="墨工做完了")
+            self.assertEqual(res, {"woke": True, "notified": True})
+            self.assertEqual(len(gem_calls), 1)
+            self.assertTrue(gem_calls[0][0].endswith("/gem/api/internal/wakeup"))
+            self.assertEqual(gem_calls[0][1]["uiSessionId"], "session-newest-123")
+            self.assertEqual(gem_calls[0][1]["source"], "mogong")
+            self.assertEqual(gem_calls[0][1]["status"], "pending_review")
+            self.assertEqual(gem_calls[0][2], "gem_test_token")
+            self.assertEqual(len(hub_calls), 1)
+            self.assertEqual(hub_calls[0][1]["name"], "message_xiong")
+            db.close()
+
+    def test_notifier_request_review_falls_back_to_wake_set(self):
         with tempfile.TemporaryDirectory() as td:
             db = storage.Storage(os.path.join(td, "b.db"))
             key_file = os.path.join(td, "hub.key")
@@ -232,7 +283,7 @@ class FinalReviewGateTests(unittest.TestCase):
                 calls.append((url, payload, key))
                 return True
 
-            n = notifier.Notifier(db, key_file=key_file, post_fn=fake_post)
+            n = notifier.Notifier(db, key_file=key_file, post_fn=fake_post, gem_token_file="")
             res = n.request_review("待审 #16654", "请审源码", notify_text="墨工做完了")
             self.assertEqual(res, {"woke": True, "notified": True})
             self.assertEqual(len(calls), 2)
