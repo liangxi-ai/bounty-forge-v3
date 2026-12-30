@@ -29,6 +29,7 @@ RAIL = "makefun"
 MAX_ITERATIONS = 3
 MAX_PER_DAY = 3
 COOLDOWN_HOURS = 12
+SERVER_ONLY_COOLDOWN_DAYS = 7
 MIN_DEADLINE_HOURS = 6
 MAX_REFERENCE_BYTES = 8 * 1024 * 1024
 KIT_DIR = "kit"
@@ -36,6 +37,9 @@ KIT_PARTS = ("RULES.txt", "competition.yaml", "examples", "starter", "baselines"
 OPEN_STATUSES = ("discovered", "shortlisted")
 SETTLED_STAGES = ("scored", "rejected")
 FEE_RX = re.compile(r"entry fee", re.I)
+EXTERNAL_LIVE_RX = re.compile(r"predicted\.gg|boost make\.fun's newest posts|on x\b|live .* bot", re.I)
+# The kit evaluator tells us itself when grading happens on make.fun, not on this machine.
+SERVER_ONLY_ERRORS = ("graded on the server only", "house grades it from its competition directory")
 COMPATIBLE_RX = re.compile(r"python|node|javascript|typescript|algorithm|solver|optimi[sz]|puzzle|fastest|exact", re.I)
 INSTRUCTIONS = (
     "Build the best possible entry for this programming competition. kit/RULES.txt is the authoritative contract for "
@@ -78,7 +82,8 @@ def paid_slugs():
 
 
 def _on_hold(db, slug, confirm, now):
-    if db.has_delivery(RAIL, slug) or int(db.get_meta(f"makefun_quota:{slug}") or 0) > now:
+    if db.has_delivery(RAIL, slug) or int(db.get_meta(f"makefun_quota:{slug}") or 0) > now \
+            or int(db.get_meta(f"makefun_server_only:{slug}") or 0) > now:
         return True
     # A dry run never holds back a confirmed one.
     return any(r["updated_at"] > now - COOLDOWN_HOURS * 3600 and not (confirm and r["dry_run"])
@@ -92,6 +97,12 @@ def pick_competitions(db, limit=2, confirm=False, now_ts=None):
         slug, deadline = row["external_id"], row["deadline_ts"]
         hours = (deadline - now) / 3600 if deadline else 24 * 7
         text = " ".join((row["title"] or "", *(workshop.raw_field(row, k) for k in ("skills", "desc_snippet"))))
+        try:
+            raw = json.loads(row.get("raw_json") or "{}")
+        except (ValueError, TypeError):
+            raw = {}
+        if EXTERNAL_LIVE_RX.search(text) or (isinstance(raw, dict) and raw.get("blind_rounds")):
+            continue
         warnings = json.loads(row["warnings_json"] or "[]")
         has_fee = any(FEE_RX.search(str(w)) for w in warnings)
         if hours < MIN_DEADLINE_HOURS or not COMPATIBLE_RX.search(text) or (has_fee and slug not in paid) \
@@ -113,6 +124,8 @@ def entry_problem(requirements):
     how, harness = requirements.get("how_to_submit") or {}, (requirements.get("competition") or {}).get("harness")
     if harness not in makefun_kit.HARNESSES:
         return f"harness {harness} cannot be graded locally"
+    if requirements.get("blind_rounds"):
+        return "blind_rounds cannot be graded locally"
     for key in ("strict_transcripts", "requires_tool", "barred_sources"):
         if how.get(key):
             return f"competition sets {key}"
@@ -310,7 +323,22 @@ def grind_one(db, row, client, github, solver, confirm=False, keypair_path=None,
         shutil.rmtree(kit_dir, ignore_errors=True)
         client.download_kit(slug, kit_dir)
         kit = makefun_kit.kit_root(kit_dir)
-        baseline = measure_baseline(kit_dir)
+        problem = makefun_kit.local_grade_problem(kit)
+        if problem:
+            db.set_meta(f"makefun_server_only:{slug}", now + SERVER_ONLY_COOLDOWN_DAYS * 86400)
+            save("skipped", error=problem)
+            attempt.item.update(status="skipped", error=problem)
+            return attempt.item
+        try:
+            baseline = measure_baseline(kit_dir)
+        except KitError as exc:
+            if not any(needle in str(exc) for needle in SERVER_ONLY_ERRORS):
+                raise
+            problem = str(exc)
+            db.set_meta(f"makefun_server_only:{slug}", now + SERVER_ONLY_COOLDOWN_DAYS * 86400)
+            save("skipped", error=problem)
+            attempt.item.update(status="skipped", error=problem)
+            return attempt.item
         save("skipped", baseline_score=baseline["score"], metric=baseline["metric"], direction=baseline["direction"])
         _add_reference(kit, root)
         brief = {"instructions": INSTRUCTIONS, "title": title, "url": row["url"],
@@ -383,7 +411,8 @@ def run_grind(db, max_tasks=1, confirm=False, notify_fn=None, client=None, githu
         return {**result, "skipped_reason": problem}
     solver = solver or _default_solver(secret_dir)
     # Look past the limit, because a competition may turn out to be closed to this account.
-    for row in pick_competitions(db, max(0, int(max_tasks)) * 5, confirm, now_ts):
+    lookahead = max(30, int(max_tasks) * 10) if int(max_tasks) > 0 else 0
+    for row in pick_competitions(db, lookahead, confirm, now_ts):
         if len(result["attempted"]) >= int(max_tasks):
             break
         if confirm and db.count_daily_submissions(RAIL, now_ts=now_ts) >= int(max_per_day):

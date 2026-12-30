@@ -56,6 +56,38 @@ def kit_root(dest):
     raise KitError("the kit has no competition.yaml or command line")
 
 
+def local_grade_problem(kit):
+    """Why this kit cannot be graded locally; empty when it can.
+
+    ``program/v1`` kits are only locally gradeable when the kit ships its own grading
+    material: a ``pack:`` (test pack) or a ``generator:`` (local instance generator).
+    Any other harness is graded by the kit CLI as usual.
+    """
+    path = os.path.join(kit, "competition.yaml")
+    if not os.path.isfile(path) or os.path.islink(path):
+        return "the kit has no competition.yaml"
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    inline = re.search(r"^harness:[ \t]*([^\s#]+)", text, re.M)
+    if inline:
+        kind = inline.group(1).strip("'\"")
+        if kind.lower() != "program/v1":
+            return ""
+        return ("server-only program/v1 competition: no local pack or generator in kit; "
+                "the entry is graded on make.fun and we cannot verify it locally")
+    block = re.search(r"^harness:[ \t]*\n((?:[ \t].*\n?|\n)*)", text, re.M)
+    if not block:
+        return ""
+    body = block.group(1)
+    kind_m = re.search(r"^[ \t]+kind:[ \t]*([^\s#]+)", body, re.M)
+    if not kind_m or kind_m.group(1).strip("'\"").lower() != "program/v1":
+        return ""
+    if re.search(r"^[ \t]+(?:pack|generator):(?:\s|$)", body, re.M):
+        return ""
+    return ("server-only program/v1 competition: no local pack or generator in kit; "
+            "the entry is graded on make.fun and we cannot verify it locally")
+
+
 def _execute(cmd, cwd, timeout):
     """``(code, stdout, stderr)``; the two streams stay apart because stdout is JSON."""
     with tempfile.TemporaryDirectory(prefix="makefun-", ignore_cleanup_errors=True) as home:

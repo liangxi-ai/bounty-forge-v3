@@ -91,8 +91,25 @@ def repo_candidates(row):
              "paths": [] if "" in e["paths"] else sorted(set(e["paths"]))} for e in ranked]
 
 
-def pick_targets(db, limit=5, min_usd=1000.0, confirm=False, now_ts=None):
-    """Open audit programs with a public repository, best first, skipping recently audited ones."""
+def deposit_warning(row, flags):
+    """Human-readable join of the deposit/pay-to-submit warnings of one target; empty when free."""
+    try:
+        warnings = json.loads(row.get("warnings_json") or "[]")
+    except ValueError:
+        warnings = []
+    related = [str(w) for w in warnings
+               if any(term in str(w).lower() for term in ("垫资", "刷量", "付费", "押金", "deposit", "pay to submit"))]
+    if "deposit:volume" in flags:
+        related.append("目标要求先垫资或刷交易量")
+    return "；".join(dict.fromkeys(related))
+
+
+def pick_targets(db, limit=5, min_usd=1000.0, confirm=False, now_ts=None, allow_deposit=False):
+    """Open audit programs with a public repository, best first, skipping recently audited ones.
+
+    ``allow_deposit`` lets a manually paid, offline audit pass through programs whose rules require
+    a deposit or pay-to-submit. It never lifts KYC, geo or AI exclusions.
+    """
     now = int(time.time() if now_ts is None else now_ts)
     rows = db._rows("SELECT * FROM opportunities WHERE source IN (?, ?, ?) AND status IN (?, ?) "
                     "AND COALESCE(kyc_required, 0) = 0", (*PLATFORMS, *OPEN_STATUSES))
@@ -108,7 +125,9 @@ def pick_targets(db, limit=5, min_usd=1000.0, confirm=False, now_ts=None):
             known = []
         result = scoring.score_opportunity({**row, "warnings": known}, now_ts=now)
         flags = [f for f in result["trap_flags"] if not (unknown_ok and f == "reward:unknown")]
-        if "expired" in flags or any(f.startswith(workshop.BLOCKING_FLAGS) for f in flags):
+        blocking = [f for f in flags if f.startswith(workshop.BLOCKING_FLAGS)
+                    and not (allow_deposit and f == "deposit:volume")]
+        if "expired" in flags or blocking:
             continue
         # A dry run never holds back a confirmed one.
         recent = [a for a in db.list_audits(opp_uid=row["uid"]) if a["updated_at"] > now - COOLDOWN_DAYS * 86400
@@ -116,7 +135,8 @@ def pick_targets(db, limit=5, min_usd=1000.0, confirm=False, now_ts=None):
         candidates = repo_candidates(row)
         if recent or not candidates:
             continue
-        picked.append({**row, "score": result["score"], "repos": candidates})
+        picked.append({**row, "score": result["score"], "repos": candidates,
+                       "deposit_warning": deposit_warning(row, flags)})
     picked.sort(key=lambda r: (-r["score"], -(r["reward_usd"] or 0), r["uid"]))
     return picked[:max(0, int(limit))]
 

@@ -220,7 +220,7 @@ def critique(target, finding, source, proof, critic):
 
 
 # ---- report ------------------------------------------------------------------------
-def render_report(platform, target, finding, poc_path, source, proof):
+def render_report(platform, target, finding, poc_path, source, proof, deposit_warning=""):
     """Markdown in the section order each platform's form asks for."""
     lines = target["repo_url"] + f"/blob/{target['commit_sha']}/{finding['target_file']}"
     poc = "\n".join((f"Save as `{poc_path}`, then run `forge test --match-path {poc_path} -vvv`.", "",
@@ -238,7 +238,12 @@ def render_report(platform, target, finding, poc_path, source, proof):
                       ("Proof of Concept", poc), ("Recommended mitigation steps", finding["recommendation"])),
     }[platform]
     head = [f"# {finding['title']}", "", f"- Severity: {finding['severity']}", f"- Repository: {target['repo_url']}",
-            f"- Commit: `{target['commit_sha']}`", "- Prepared with AI assistance; review it before you submit it", ""]
+            f"- Commit: `{target['commit_sha']}`", "- Prepared with AI assistance; review it before you submit it"]
+    warn = deposit_warning or target.get("deposit_warning") or ""
+    if warn:
+        head.append(f"- ⚠️ Deposit / Pay-to-Submit required before filing: {warn} "
+                    "(offline audit was free; verify PoC carefully before paying manually)")
+    head.append("")
     return qa_gate.redact_secrets("\n".join(head + [f"## {name}\n\n{body}\n" for name, body in sections]))
 
 
@@ -295,10 +300,11 @@ def audit_target(row, target, llm, critic=None, is_known=None, **sandbox):
     if objection:
         return {**reject("critic", objection), "finding": finding}
     gates["critic"] = {"passed": True}
-    report = render_report(row["source"], target, finding, poc_path, source, proof)
+    report = render_report(row["source"], target, finding, poc_path, source, proof,
+                           deposit_warning=row.get("deposit_warning", ""))
     body = {"platform": row["source"], "opportunity": row["uid"], "program_url": row["url"], **finding,
             "repo_url": target["repo_url"], "commit_sha": target["commit_sha"], "fingerprint": mark,
-            "poc_path": poc_path, "gates": gates}
+            "poc_path": poc_path, "gates": gates, "deposit_warning": row.get("deposit_warning", "")}
     workshop.write_files(target["out_dir"], {
         "REPORT.md": report, os.path.basename(poc_path): qa_gate.redact_secrets(source),
         "FINDING.json": qa_gate.redact_secrets(json.dumps(body, ensure_ascii=False, indent=2))})
@@ -306,7 +312,7 @@ def audit_target(row, target, llm, critic=None, is_known=None, **sandbox):
 
 
 def run_audit(db, max_targets=1, confirm=False, notify_fn=None, llm=None, critic=None, github=None, workdir=None,
-              secret_dir=None, remote_host=None, runner=None, min_usd=1000.0, now_ts=None):
+              secret_dir=None, remote_host=None, runner=None, min_usd=1000.0, now_ts=None, allow_deposit=False):
     """Audit the best open targets. ``confirm`` makes a verified finding live and sends the alert."""
     result = {"rail": RAIL, "dry_run": not confirm, "attempted": [], "skipped": [], "errors": []}
     llm = llm or llm_bidder.LLMClient(secret_dir=secret_dir)
@@ -314,7 +320,7 @@ def run_audit(db, max_targets=1, confirm=False, notify_fn=None, llm=None, critic
     if not llm.available:
         return {**result, "skipped_reason": "LLM not configured"}
     sandbox = {"remote_host": remote_host, "runner": runner}
-    targets = pick_targets(db, max_targets, min_usd, confirm, now_ts)
+    targets = pick_targets(db, max_targets, min_usd, confirm, now_ts, allow_deposit)
     problem = audit_sandbox.sandbox_problem(**sandbox) if targets else ""
     if problem:
         return {**result, "skipped_reason": problem}
@@ -345,9 +351,12 @@ def run_audit(db, max_targets=1, confirm=False, notify_fn=None, llm=None, critic
         if item["status"] == "verified" and confirm:
             db.set_workspace(row["uid"], item["workspace"])
             if notify_fn:
+                warning = row.get("deposit_warning")
                 notify_fn(f"审计发现待人工提交 [{finding['severity']}] {row['title'][:60]}\n"
                           f"{finding['title'][:120]}\n"
-                          f"{item['workspace']}/REPORT.md")
+                          f"{item['workspace']}/REPORT.md"
+                          + (f"\n⚠️ Deposit / Pay-to-Submit: {warning} "
+                             "(offline audit was free; verify PoC carefully before paying manually)" if warning else ""))
     return result
 
 

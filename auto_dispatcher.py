@@ -23,12 +23,13 @@ import makefun_grinder
 import mogong_runner
 import publisher
 import qa_gate
+import web_submitter
 import workshop
 
-RAILS = ("makefun", "audit", "clawhunt", "github", "devto", "web_queue")
-DAILY_CAPS = {"makefun": 3, "audit": 4, "clawhunt": 4, "github": 2, "devto": 1, "web_queue": 5}
+RAILS = ("makefun", "audit", "clawhunt", "github", "devto", "web_queue", "web_submit")
+DAILY_CAPS = {"makefun": 3, "audit": 4, "clawhunt": 4, "github": 2, "devto": 1, "web_queue": 5, "web_submit": 5}
 COOLDOWN_SECONDS = {"makefun": 3600, "audit": 6 * 3600, "clawhunt": 0, "github": 3600, "devto": 6 * 3600,
-                    "web_queue": 0}
+                    "web_queue": 0, "web_submit": 0}
 WEB_HOSTS = {"itch_jam": "itch.io", "superteam_bounty": "superteam.fun", "devpost": "devpost.com"}
 MANIFEST = "READY_TO_SUBMIT.json"
 # A different name, so that nothing polling for manifests can act on a rehearsal.
@@ -204,7 +205,8 @@ def _allowance(db, rail, max_tasks, confirm, caps, cooldowns, now):
 
 
 # ---- orchestration -----------------------------------------------------------------
-def _jobs(db, confirm, notify_fn, workdir, secret_dir, engine, remote_host, min_usd, final_review, review_fn, clients):
+def _jobs(db, confirm, notify_fn, workdir, secret_dir, engine, remote_host, min_usd, final_review, review_fn, clients,
+          allow_deposit=False):
     """``{rail: call(max_tasks)}``. Clients are created lazily, so one bad setting stops one rail."""
     def github():
         return clients.get("github") or publisher.GitHubPublisher()
@@ -220,7 +222,8 @@ def _jobs(db, confirm, notify_fn, workdir, secret_dir, engine, remote_host, min_
             solver=clients.get("solver"), workdir=workdir, secret_dir=secret_dir),
         "audit": lambda n: chain_audit.run_audit(
             db, max_targets=n, confirm=confirm, notify_fn=notify_fn, llm=clients.get("llm"), github=github(),
-            workdir=workdir, secret_dir=secret_dir, remote_host=remote_host, runner=clients.get("sandbox")),
+            workdir=workdir, secret_dir=secret_dir, remote_host=remote_host, runner=clients.get("sandbox"),
+            allow_deposit=allow_deposit),
         "clawhunt": lambda n: delivery_engine.fulfill_clawhunt_orders(
             db, client=clients.get("clawhunt"), max_orders=n, final_review=final_review, review_fn=review_fn,
             **shared()),
@@ -229,12 +232,15 @@ def _jobs(db, confirm, notify_fn, workdir, secret_dir, engine, remote_host, min_
             db, rails=("devto",), max_tasks=n, min_usd=min_usd, **shared()),
         "web_queue": lambda n: run_web_queue(
             db, max_tasks=n, min_usd=min_usd, confirm=confirm, notify_fn=notify_fn, github=github()),
+        "web_submit": lambda n: web_submitter.submit_web_queue(
+            db, max_tasks=n, confirm=confirm, notify_fn=notify_fn, cdp_url=clients.get("cdp_url"),
+            runner=clients.get("web_runner")),
     }
 
 
 def run_dispatch(db, rails=RAILS, max_tasks=1, confirm=False, notify_fn=None, workdir=None, secret_dir=None,
                  engine="auto", remote_host=None, min_usd=50.0, caps=None, cooldowns=None, final_review=None,
-                 review_fn=None, clients=None, now_ts=None):
+                 review_fn=None, clients=None, now_ts=None, allow_deposit=False):
     """Run the chosen rails in order and log the run. One rail failing never stops the others."""
     unknown = sorted(set(rails) - set(RAILS))
     if unknown or not rails:
@@ -244,7 +250,7 @@ def run_dispatch(db, rails=RAILS, max_tasks=1, confirm=False, notify_fn=None, wo
     caps, cooldowns = {**DAILY_CAPS, **(caps or {})}, {**COOLDOWN_SECONDS, **(cooldowns or {})}
     now = int(time.time() if now_ts is None else now_ts)
     jobs = _jobs(db, confirm, notify_fn, workdir, secret_dir, engine, remote_host, min_usd, final_review, review_fn,
-                 clients or {})
+                 clients or {}, allow_deposit)
     run_id = db.start_autopilot_run(("dispatch", *rails), dry_run=not confirm, now_ts=now)
     results, errors = {}, []
     for rail in rails:

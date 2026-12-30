@@ -29,6 +29,7 @@ import scoring
 import sources
 import storage
 import treasury
+import web_submitter
 
 CST = timezone(timedelta(hours=8))
 DEFAULT_WORKDIR = "/var/lib/lx-bounty-loop/hunts"
@@ -966,13 +967,15 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         if args.audit_cmd == "scan":
             res = {"targets": [
                 {k: t[k] for k in ("uid", "title", "url", "reward_usd", "score", "deadline_ts", "repos")}
-                for t in chain_audit.pick_targets(db, args.limit, args.min_usd)]}
+                for t in chain_audit.pick_targets(db, args.limit, args.min_usd,
+                                                  allow_deposit=args.allow_deposit_targets)]}
         elif args.audit_cmd == "status":
             res = chain_audit.audit_status(db)
         else:
             res = chain_audit.run_audit(
                 db, max_targets=args.max_targets, confirm=args.confirm, notify_fn=_notify_fn(db, args.confirm),
-                secret_dir=args.secret_dir, remote_host=args.remote_host, min_usd=args.min_usd)
+                secret_dir=args.secret_dir, remote_host=args.remote_host, min_usd=args.min_usd,
+                allow_deposit=args.allow_deposit_targets)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.audit_cmd == "scan":
@@ -1005,13 +1008,18 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     with storage.Storage() as db:
         if args.dispatch_cmd == "status":
             res = auto_dispatcher.dispatch_status(db)
+        elif args.dispatch_cmd == "submit-web":
+            res = web_submitter.submit_web_queue(
+                db, max_tasks=args.max_tasks, confirm=args.confirm,
+                notify_fn=_notify_fn(db, args.confirm), cdp_url=args.cdp_url)
         else:
             rails = tuple(dict.fromkeys(r.strip() for r in args.rails.split(",") if r.strip()))
             try:
                 res = auto_dispatcher.run_dispatch(
                     db, rails=rails, max_tasks=args.max_tasks, confirm=args.confirm,
                     notify_fn=_notify_fn(db, args.confirm), secret_dir=args.secret_dir, engine=args.engine,
-                    remote_host=args.remote_host, min_usd=args.min_usd, review_fn=_review_fn(db, args.confirm))
+                    remote_host=args.remote_host, min_usd=args.min_usd, review_fn=_review_fn(db, args.confirm),
+                    allow_deposit=args.allow_deposit_targets)
             except ValueError as exc:
                 print(f"dispatch 失败：{exc}", file=sys.stderr)
                 return 2
@@ -1019,6 +1027,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.dispatch_cmd == "status":
         _print_dispatch_status(res)
+    elif args.dispatch_cmd == "submit-web":
+        _print_rail(res)
     else:
         for rail in res["rails"].values():
             _print_rail(rail)
@@ -1406,9 +1416,13 @@ def build_parser() -> argparse.ArgumentParser:
     au_sub = p_au.add_subparsers(dest="audit_cmd", required=True)
     au_sc = au_sub.add_parser("scan", help="列出可审计的公开合约靶子（不克隆）")
     au_sc.add_argument("--limit", type=int, default=10)
+    au_sc.add_argument("--allow-deposit-targets", action="store_true",
+                       help="允许审计需垫资/付费提交的目标（审计免费，付款须人工决定）")
     au_run = au_sub.add_parser("run", help="审计最优靶子（只生成报告草稿，绝不自动投递或上链）")
     au_run.add_argument("--remote-host", default=None, help="在该 SSH 主机的 Docker 中运行沙箱，例如 old-sg")
     au_run.add_argument("--max-targets", type=int, default=1)
+    au_run.add_argument("--allow-deposit-targets", action="store_true",
+                        help="允许审计需垫资/付费提交的目标（审计免费，付款须人工决定）")
     au_run.add_argument("--confirm", action="store_true", help="正式入库并推送告警")
     au_run.add_argument("--secret-dir", default=None)
     au_st = au_sub.add_parser("status", help="查看审计记录与各闸门结果")
@@ -1426,10 +1440,16 @@ def build_parser() -> argparse.ArgumentParser:
     dp_run.add_argument("--min-usd", type=float, default=50.0)
     dp_run.add_argument("--engine", default="auto", choices=mogong_runner.ENGINES)
     dp_run.add_argument("--remote-host", default=None)
+    dp_run.add_argument("--allow-deposit-targets", action="store_true",
+                        help="允许审计需垫资/付费提交的目标（审计免费，付款须人工决定）")
     dp_run.add_argument("--confirm", action="store_true")
     dp_run.add_argument("--secret-dir", default=None)
     dp_st = dp_sub.add_parser("status", help="查看额度、冷却、待投稿清单与最近运行")
-    for dp in (dp_run, dp_st):
+    dp_sw = dp_sub.add_parser("submit-web", help="通过共享 Chrome CDP 自动执行网页投稿（默认干跑，--confirm 才操作）")
+    dp_sw.add_argument("--max-tasks", type=int, default=3)
+    dp_sw.add_argument("--cdp-url", default=None)
+    dp_sw.add_argument("--confirm", action="store_true")
+    for dp in (dp_run, dp_st, dp_sw):
         dp.add_argument("--json", action="store_true")
         dp.set_defaults(func=_cmd_dispatch)
 

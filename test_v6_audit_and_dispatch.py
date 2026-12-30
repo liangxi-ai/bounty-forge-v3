@@ -298,6 +298,25 @@ class AuditPipelineTests(v4.RailCase):
             self.assertEqual(json.load(fh)["severity"], "high")
         self.assertEqual(len(self.notes), 1)
 
+    def test_deposit_targets_need_opt_in_and_warn_in_every_verified_output(self):
+        row = self.store.get_opportunity("immunefi:acme")
+        self.store._execute("UPDATE opportunities SET raw_json = ?, warnings_json = ? WHERE uid = ?",
+                            (json.dumps({"repo_urls": [ACME], "desc_snippet": "pay to submit"}),
+                             json.dumps(["pay to submit; deposit required"]), row["uid"]))
+        self.assertEqual(audit_targets.pick_targets(self.store), [])
+        selected = audit_targets.pick_targets(self.store, allow_deposit=True)
+        self.assertEqual(len(selected), 1)
+        self.assertTrue(selected[0]["deposit_warning"])
+        # Run the same verified flow with a warning carried from target selection.
+        self.patch(chain_audit, "pick_targets", lambda *a, **k: selected)
+        item = self.audit(hypothesis(), json.dumps(VERDICT), allow_deposit=True)
+        self.assertEqual(item["status"], "verified")
+        with open(os.path.join(item["workspace"], "REPORT.md"), encoding="utf-8") as fh:
+            self.assertIn("Deposit / Pay-to-Submit required before filing", fh.read())
+        with open(os.path.join(item["workspace"], "FINDING.json"), encoding="utf-8") as fh:
+            self.assertTrue(json.load(fh)["deposit_warning"])
+        self.assertIn("offline audit was free", self.notes[0])
+
     def test_a_cheating_poc_is_rejected_before_it_runs(self):
         for code in ("vm.store(address(vault), 0, 0);", "vm.prank(owner);", "vm.deal(address(vault), 9 ether);"):
             item = self.audit(hypothesis(POC.replace(HOOK, HOOK + code)), now_ts=None, confirm=False)
@@ -484,6 +503,19 @@ class GrinderCase(v4.RailCase):
 
 
 class GrinderTests(GrinderCase):
+    def test_local_grade_problem_checks_program_harness_children(self):
+        root = os.path.join(self.tmp, "kit")
+        os.makedirs(root)
+        path = os.path.join(root, "competition.yaml")
+        for yaml, expected in (("harness: program/v1\n", True),
+                               ("harness:\n  kind: program/v1\n", True),
+                               ("harness:\n  kind: program/v1\n  pack:\n    dev: x\n", False),
+                               ("harness:\n  kind: program/v1\n  generator: score.py\n", False),
+                               ("harness:\n  kind: bars-replay/v1\n", False)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(yaml)
+            self.assertEqual(bool(makefun_kit.local_grade_problem(root)), expected, yaml)
+
     def test_competitions_are_ranked_and_unsuitable_ones_skipped(self):
         now = 1_800_000_000
         far = now + 5 * 86400
@@ -496,6 +528,11 @@ class GrinderTests(GrinderCase):
         self.store.record_makefun_run("cooling", "no_improvement", dry_run=False, now_ts=now - 60)
         self.add("spent", deadline_ts=far)
         self.store.set_meta("makefun_quota:spent", now + 60)
+        self.add("live", title="Live trading bot on X", deadline_ts=far)
+        self.add("boost", deadline_ts=far, raw_json={"desc_snippet": "Boost make.fun's newest posts"})
+        self.add("blind", deadline_ts=far, raw_json={"blind_rounds": 3})
+        self.add("cooled", deadline_ts=far)
+        self.store.set_meta(f"makefun_server_only:cooled", now + 60)
 
         def picked():
             return [r["slug"] for r in makefun_grinder.pick_competitions(self.store, 10, now_ts=now)]
@@ -503,6 +540,21 @@ class GrinderTests(GrinderCase):
         self.assertEqual(picked(), ["quiet", "crowded"])
         os.environ["MAKEFUN_PAID_SLUGS"] = "fee"
         self.assertIn("fee", picked())
+
+    def test_a_server_only_kit_is_skipped_with_a_cooldown_and_the_run_advances(self):
+        self.add("solo", reward_usd=200.0, deadline_ts=1_800_000_000 + 5 * 86400)
+        self.add(deadline_ts=1_800_000_000 + 5 * 86400)
+        now = 1_800_000_000
+        self.patch(makefun_kit, "local_grade_problem",
+                   lambda kit: "server-only program/v1 competition" if "solo" in kit else "")
+        self.site = None
+        result = self.grind(self.solver(12), now_ts=now, max_tasks=1)
+        self.assertEqual([i["status"] for i in result["attempted"]], ["submitted"])
+        self.assertEqual([s["id"] for s in result["skipped"]], ["solo"])
+        self.assertIn("server-only", result["skipped"][0]["reason"])
+        self.assertEqual(self.store.list_makefun_runs("solo")[0]["status"], "skipped")
+        self.assertGreater(int(self.store.get_meta("makefun_server_only:solo")), now + 6 * 86400)
+        self.assertEqual(self.solved[-1]["brief"]["title"], "Fastest Python solver")
 
     def test_the_solver_iterates_until_the_score_beats_the_baseline(self):
         self.add()
@@ -715,10 +767,11 @@ class DispatchTests(v4.RailCase):
         self.patch(makefun_grinder, "run_grind", record("makefun"))
         self.patch(chain_audit, "run_audit", record("audit"))
         self.patch(auto_dispatcher, "run_web_queue", record("web_queue"))
+        self.patch(auto_dispatcher.web_submitter, "submit_web_queue", record("web_submit"))
         for name in ("fulfill_clawhunt_orders", "run_github_bounty_autopilot", "run_packager_autopilot"):
             self.patch(auto_dispatcher.delivery_engine, name, record(name))
         result = auto_dispatcher.run_dispatch(db)
-        self.assertEqual((result["errors"], len(seen), set(seen.values())), ([], 6, {False}))
+        self.assertEqual((result["errors"], len(seen), set(seen.values())), ([], 7, {False}))
 
 
 # ---- storage and CLI ---------------------------------------------------------------------
