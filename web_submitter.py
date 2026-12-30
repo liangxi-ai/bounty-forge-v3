@@ -200,7 +200,7 @@ def submit_web_queue(db, max_tasks: int = 3, confirm: bool = False, notify_fn=No
             db.set_status(uid, "submitted", "Web submission completed", now_ts=now)
             if notify_fn:
                 notify_fn(qa_gate.redact_secrets(
-                    f"Web submission completed: {item.get('title', uid)} — {payload.get('submission_url') or payload.get('game_url', '')}"))
+                    f"网页自动投稿完成：{item.get('title', uid)} — {payload.get('submission_url') or payload.get('game_url', '')}"))
         elif status == "skipped" and reason in {"jam_bans_ai", "jam_closed"}:
             db.set_status(uid, "skipped", clean_reason, now_ts=now)
         elif status == "deferred":
@@ -209,7 +209,7 @@ def submit_web_queue(db, max_tasks: int = 3, confirm: bool = False, notify_fn=No
             db.set_meta(cooldown_key, now + 24 * 3600)
             if notify_fn:
                 notify_fn(qa_gate.redact_secrets(
-                    f"Web submission needs human attention: {item.get('title', uid)} — {clean_reason}"))
+                    f"网页投稿需人工介入（请检查共享浏览器）：{item.get('title', uid)} — {clean_reason}"))
         elif status == "failed":
             try:
                 db.record_delivery("web_submit", uid, "failed", dry_run=not confirm,

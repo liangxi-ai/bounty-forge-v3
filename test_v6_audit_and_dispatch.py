@@ -810,11 +810,14 @@ class StorageAndCliTests(v4.V4Case):
         for argv in (["audit", "status"], ["dispatch", "status"]):
             self.assertEqual(self.run_cli(argv)[0], 0)
         self.assertEqual(self.run_cli(["dispatch", "run", "--rails", "nope"])[0], 2)
-        with mock.patch.object(rail_makefun, "_http_request", FakeMakeFun()) as site:
+        notes = []
+        with mock.patch.object(rail_makefun, "_http_request", FakeMakeFun()) as site, \
+                mock.patch("bounty_loop._notify_fn", return_value=notes.append):
             self.assertEqual(self.run_cli(["makefun", "prizes"])[0], 0)
             self.assertEqual(site.posts, [])
             self.assertEqual(self.run_cli(["makefun", "prizes", "--confirm"])[0], 0)
             self.assertEqual(site.posts, [("/api/claims/c1/clearance", {"us_person": False})])
+            self.assertEqual(len(notes), 1)
 
 
 if __name__ == "__main__":
